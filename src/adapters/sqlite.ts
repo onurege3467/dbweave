@@ -5,6 +5,9 @@ import path from 'path';
 import { SQLiteConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
 
+/** Backtick-quoted identifier: unlike "x", an unknown name errors instead of becoming a string literal. */
+const qi = (id: string) => '`' + String(id).replace(/`/g, '``') + '`';
+
 export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
   private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
@@ -83,10 +86,10 @@ export class SQLiteDatabase extends IDatabase {
     let missing = this._schema.missing(table, keys);
     if (missing && !missing.length) return;
     if (!missing) {
-      const info: any[] = await this.query(`PRAGMA table_info("${table}")`);
+      const info: any[] = await this.query(`PRAGMA table_info(${qi(table)})`);
       if (!info.length) {
-        const defs = keys.filter(k => k !== '_id').map(k => `"${k}" TEXT`);
-        await this.query(`CREATE TABLE IF NOT EXISTS "${table}" (_id INTEGER PRIMARY KEY AUTOINCREMENT${defs.length ? ', ' + defs.join(',') : ''})`);
+        const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} TEXT`);
+        await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} (_id INTEGER PRIMARY KEY AUTOINCREMENT${defs.length ? ', ' + defs.join(',') : ''})`);
         this._schema.set(table, ['_id', ...keys]);
         return;
       }
@@ -94,33 +97,33 @@ export class SQLiteDatabase extends IDatabase {
       missing = this._schema.missing(table, keys)!;
     }
     for (const key of missing) {
-      await this.query(`ALTER TABLE "${table}" ADD COLUMN "${key}" TEXT`).catch(e => {
+      await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN ${qi(key)} TEXT`).catch(e => {
         if (!/duplicate column/i.test(e.message)) throw e;
       });
       this._schema.add(table, key);
     }
   }
 
-  async insert(table: string, data: any): Promise<number> {
+  async insert(table: string, data: Record<string, any>): Promise<any> {
     await this.runHooks('beforeInsert', table, data);
-    return this._execute('insert', table, async () => {
+    const id = await this._execute('insert', table, async () => {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
-      const sql = `INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`;
+      const sql = `INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`;
       const res = await this.query(sql, Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
-      const finalData = { _id: res.lastID, ...data };
-      await this.runHooks('afterInsert', table, finalData);
       return res.lastID;
     });
+    await this.runHooks('afterInsert', table, { _id: id, ...data });
+    return id;
   }
 
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...where });
-      const set = Object.keys(data).map(k => `"${k}" = ?`).join(',');
+      const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(',');
       const { whereClause, values: whereValues } = this._buildWhereClause(where);
-      const sql = `UPDATE "${table}" SET ${set} ${whereClause}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const res = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...whereValues]);
       return res.changes;
     });
@@ -131,7 +134,7 @@ export class SQLiteDatabase extends IDatabase {
     return this._execute('delete', table, async () => {
       await this.ensureTable(table, where);
       const { whereClause, values } = this._buildWhereClause(where);
-      const sql = `DELETE FROM "${table}" ${whereClause}`;
+      const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const res = await this.query(sql, values);
       return res.changes;
     });
@@ -141,7 +144,7 @@ export class SQLiteDatabase extends IDatabase {
     return this._execute('select', table, async () => {
       await this.ensureTable(table, where || {});
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT * FROM "${table}" ${whereClause}`, values);
+      const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
       return rows.map((r: any) => {
         const nr: any = {};
         for (const k in r) { try { nr[k] = JSON.parse(r[k]); } catch { nr[k] = r[k]; } }
@@ -162,31 +165,37 @@ export class SQLiteDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute('bulkInsert', table, async () => {
-      await this.ensureTable(table, dataArray[0]);
+    const { keys, sample } = await this.prepareBulk(table, dataArray);
+    const count = await this._execute('bulkInsert', table, async () => {
+      await this.ensureTable(table, sample);
       await this.query('BEGIN TRANSACTION');
       try {
-        const keys = Object.keys(dataArray[0]);
-        const stmt = this.db.prepare(`INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`);
         await new Promise<void>((resolve, reject) => {
-          for (const d of dataArray) stmt.run(keys.map(k => typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), (e: any) => e && reject(e));
-          stmt.finalize(e => e ? reject(e) : resolve());
+          let firstError: any = null;
+          const keep = (e: any) => { if (e && !firstError) firstError = e; };
+          // A failed prepare never calls the run/finalize callbacks, so reject right here
+          const stmt = this.db.prepare(`INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, e => e && reject(e));
+          for (const d of dataArray) stmt.run(keys.map(k => d[k] === undefined ? null : typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), keep);
+          // finalize is queued after every run, so we settle only once all rows are done
+          stmt.finalize(e => { keep(e); firstError ? reject(firstError) : resolve(); });
         });
         await this.query('COMMIT');
         return dataArray.length;
       } catch (error) {
-        await this.query('ROLLBACK');
+        await this.query('ROLLBACK').catch(() => {});
         throw error;
       }
     });
+    await this.finishBulk(table, dataArray);
+    return count;
   }
 
   async increment(table: string, incs: any, where: any): Promise<number> {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, where);
-      const set = Object.keys(incs).map(f => `"${f}" = CAST("${f}" AS NUMERIC) + ?`);
+      const set = Object.keys(incs).map(f => `${qi(f)} = CAST(${qi(f)} AS NUMERIC) + ?`);
       const { whereClause, values } = this._buildWhereClause(where);
-      const sql = `UPDATE "${table}" SET ${set} ${whereClause}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const res = await this.query(sql, [...Object.values(incs), ...values]);
       return res.changes;
     });
@@ -218,7 +227,7 @@ export class SQLiteDatabase extends IDatabase {
     const keys = Object.keys(safeWhere);
     if (!keys.length) return { whereClause: '', values: [] };
     return {
-      whereClause: 'WHERE ' + keys.map(k => `"${k}" = ?`).join(' AND '),
+      whereClause: 'WHERE ' + keys.map(k => `${qi(k)} = ?`).join(' AND '),
       values: keys.map(k => this._serializeValue(safeWhere[k]))
     };
   }

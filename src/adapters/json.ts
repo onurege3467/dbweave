@@ -45,18 +45,29 @@ export class JsonDatabase extends IDatabase {
     }
   }
 
-  private _nextId(table: string): number {
+  private _maxId(table: string): number {
     let max = this.maxIds.get(table) ?? -1;
     if (max < 0) {
       max = 0;
-      for (const row of this.db[table]) if (row._id > max) max = row._id;
+      for (const row of this.db[table]) if (typeof row._id === 'number' && row._id > max) max = row._id;
+      this.maxIds.set(table, max);
     }
-    this.maxIds.set(table, ++max);
     return max;
   }
 
+  /** Keeps the counter ahead of explicitly supplied numeric ids. */
+  private _seenId(table: string, id: any): void {
+    if (typeof id === 'number' && id > this._maxId(table)) this.maxIds.set(table, id);
+  }
+
+  private _nextId(table: string): number {
+    const next = this._maxId(table) + 1;
+    this.maxIds.set(table, next);
+    return next;
+  }
+
   private _serialize(): string {
-    return this.pretty ? this._serialize() : JSON.stringify(this.db);
+    return this.pretty ? JSON.stringify(this.db, null, 2) : JSON.stringify(this.db);
   }
 
   private _matches(row: any, where: Record<string, any>, keys: string[]): boolean {
@@ -112,8 +123,9 @@ export class JsonDatabase extends IDatabase {
     return this._execute('insert', table, async () => {
       await this.ensureTable(table);
       return this._queueRequest(() => {
-        const newId = this._nextId(table);
-        const newRow = { _id: newId, ...data };
+        const newRow = { _id: data._id ?? this._nextId(table), ...data };
+        this._seenId(table, newRow._id);
+        const newId = newRow._id;
         this.db[table].push(newRow);
         this.runHooks('afterInsert', table, newRow);
         return newId;
@@ -128,7 +140,7 @@ export class JsonDatabase extends IDatabase {
       return this._queueRequest(() => {
         let affected = 0;
         const keys = Object.keys(where);
-        for (const row of this.db[table]) if (this._matches(row, where, keys)) { Object.assign(row, data); affected++; }
+        for (const row of this.db[table]) if (this._matches(row, where, keys)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
         this.runHooks('afterUpdate', table, { affected });
         return affected;
       });
@@ -176,14 +188,21 @@ export class JsonDatabase extends IDatabase {
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
-    return this._execute('bulkInsert', table, async () => {
-      if (!dataArray.length) return 0;
+    if (!dataArray.length) return 0;
+    await this.prepareBulk(table, dataArray);
+    const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table);
       return this._queueRequest(() => {
-        for (const data of dataArray) this.db[table].push({ _id: this._nextId(table), ...data });
+        for (const data of dataArray) {
+          const row = { _id: data._id ?? this._nextId(table), ...data };
+          this._seenId(table, row._id);
+          this.db[table].push(row);
+        }
         return dataArray.length;
       });
     });
+    await this.finishBulk(table, dataArray);
+    return count;
   }
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
@@ -195,6 +214,7 @@ export class JsonDatabase extends IDatabase {
         for (const row of this.db[table]) {
           if (this._matches(row, where, keys)) {
             for (const f in incs) row[f] = (Number(row[f]) || 0) + incs[f];
+            this._seenId(table, row._id);
             affected++;
           }
         }

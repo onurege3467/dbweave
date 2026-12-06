@@ -78,9 +78,11 @@ export class RedisDatabase extends IDatabase {
     redis.call('set', KEYS[1], cjson.encode(data))
     return 1`;
 
-  private _getKey(table: string, id: string): string { return `${this.keyPrefix}${table}:${id}`; }
+  // Rows and indexes live in separate namespaces so no table name can collide with an index.
+  private _getKey(table: string, id: string): string { return `${this.keyPrefix}r:${table}:${id}`; }
   /** Set of row ids per table: replaces KEYS scans (O(all keys), blocks Redis). */
-  private _idxKey(table: string): string { return `${this.keyPrefix}__idx:${table}`; }
+  private _idxKey(table: string): string { return `${this.keyPrefix}i:${table}`; }
+  /** Storage id: `_id`, else `id` (null counts as missing). */
   private _rowId(row: any): string { return String(row._id ?? row.id); }
 
   private _matches(row: any, where: Record<string, any>): boolean {
@@ -88,10 +90,7 @@ export class RedisDatabase extends IDatabase {
     return true;
   }
 
-  /** Loads matching rows; a where on `_id`/`id` reads one key instead of the whole table. */
-  private async _find(table: string, where: Record<string, any> = {}): Promise<any[]> {
-    const direct = where._id ?? where.id;
-    const ids = direct !== undefined ? [String(direct)] : await this.client!.sMembers(this._idxKey(table));
+  private async _load(table: string, ids: string[], where: Record<string, any>): Promise<any[]> {
     if (!ids.length) return [];
     const vals = await this.client!.mGet(ids.map(id => this._getKey(table, id)));
     const rows: any[] = [];
@@ -103,9 +102,22 @@ export class RedisDatabase extends IDatabase {
     return rows;
   }
 
+  /**
+   * Loads matching rows. A where on `_id` reads one key. A where on `id` tries that key
+   * first and falls back to a table scan, since rows that also have `_id` are stored under `_id`.
+   */
+  private async _find(table: string, where: Record<string, any> = {}): Promise<any[]> {
+    if (where._id != null) return this._load(table, [String(where._id)], where);
+    if (where.id != null) {
+      const hit = await this._load(table, [String(where.id)], where);
+      if (hit.length) return hit;
+    }
+    return this._load(table, await this.client!.sMembers(this._idxKey(table)), where);
+  }
+
   private _prepare(data: Record<string, any>): Record<string, any> {
     const d = { ...data };
-    if (d._id === undefined && d.id === undefined) d._id = Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+    if (d._id == null && d.id == null) d._id = Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
     return d;
   }
 
@@ -135,7 +147,14 @@ export class RedisDatabase extends IDatabase {
       const rows = await this._find(table, where);
       if (!rows.length) return 0;
       const m = this.client!.multi();
-      for (const row of rows) m.set(this._getKey(table, this._rowId(row)), JSON.stringify({ ...row, ...data }));
+      const idx = this._idxKey(table);
+      for (const row of rows) {
+        const oldId = this._rowId(row);
+        const next = { ...row, ...data };
+        const newId = this._rowId(next);
+        if (newId !== oldId) m.del(this._getKey(table, oldId)).sRem(idx, oldId);
+        m.set(this._getKey(table, newId), JSON.stringify(next)).sAdd(idx, newId);
+      }
       await m.exec();
       return rows.length;
     });
@@ -159,19 +178,16 @@ export class RedisDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute('bulkInsert', table, async () => {
+    for (const data of dataArray) await this.runHooks('beforeInsert', table, data);
+    const rows = dataArray.map(d => this._prepare(d));
+    await this._execute('bulkInsert', table, async () => {
       const m = this.client!.multi();
-      const ids: string[] = [];
-      for (const data of dataArray) {
-        const d = this._prepare(data);
-        const id = this._rowId(d);
-        ids.push(id);
-        m.set(this._getKey(table, id), JSON.stringify(d));
-      }
-      m.sAdd(this._idxKey(table), ids);
+      for (const d of rows) m.set(this._getKey(table, this._rowId(d)), JSON.stringify(d));
+      m.sAdd(this._idxKey(table), rows.map(d => this._rowId(d)));
       await m.exec();
-      return dataArray.length;
     });
+    await this.finishBulk(table, rows);
+    return rows.length;
   }
 
   /** Atomic per-row increment via Lua (rows are stored as JSON). */

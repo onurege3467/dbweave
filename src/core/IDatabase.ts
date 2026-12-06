@@ -32,6 +32,25 @@ export abstract class IDatabase {
   }
 
   /**
+   * Runs beforeInsert on every row and returns the union of their columns,
+   * with the first non-null value per column as a type sample.
+   */
+  protected async prepareBulk(table: string, rows: Record<string, any>[]): Promise<{ keys: string[]; sample: Record<string, any> }> {
+    const sample: Record<string, any> = {};
+    for (const row of rows) {
+      await this.runHooks('beforeInsert', table, row);
+      for (const k in row) if (sample[k] === undefined || sample[k] === null) sample[k] = row[k];
+    }
+    return { keys: Object.keys(sample), sample };
+  }
+
+  /** Runs afterInsert for every row once the bulk write is committed. */
+  protected async finishBulk(table: string, rows: Record<string, any>[]): Promise<void> {
+    if (!this.hooks.afterInsert.length) return;
+    for (const row of rows) await this.runHooks('afterInsert', table, row);
+  }
+
+  /**
    * Returns performance metrics for the database and cache.
    */
   public getMetrics() {

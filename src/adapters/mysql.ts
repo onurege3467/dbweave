@@ -105,17 +105,17 @@ export class MySQLDatabase extends IDatabase {
     }
   }
 
-  async insert(table: string, data: Record<string, any>): Promise<number> {
+  async insert(table: string, data: Record<string, any>): Promise<any> {
     await this.runHooks('beforeInsert', table, data);
-    return this._execute('insert', table, async () => {
+    const id = await this._execute('insert', table, async () => {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map(() => '?').join(",")})`;
       const result = await this.query(sql, Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
-      const finalData = { _id: result.insertId, ...data };
-      await this.runHooks('afterInsert', table, finalData);
       return result.insertId;
     });
+    await this.runHooks('afterInsert', table, { _id: id, ...data });
+    return id;
   }
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
@@ -168,15 +168,16 @@ export class MySQLDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute('bulkInsert', table, async () => {
-      await this.ensureTable(table, dataArray[0]);
-      const keys = Object.keys(dataArray[0]);
+    const { keys, sample } = await this.prepareBulk(table, dataArray);
+    const affected = await this._execute('bulkInsert', table, async () => {
+      await this.ensureTable(table, sample);
       const placeholders = dataArray.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
-      const values = dataArray.flatMap(obj => keys.map(k => this._serializeValue(obj[k])));
-      const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES ${placeholders}`;
-      const result = await this.query(sql, values);
+      const values = dataArray.flatMap(obj => keys.map(k => obj[k] === undefined ? null : this._serializeValue(obj[k])));
+      const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
       return result.affectedRows;
     });
+    await this.finishBulk(table, dataArray);
+    return affected;
   }
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {

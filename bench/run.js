@@ -31,11 +31,12 @@ async function time(label, fn) {
     const db = createDatabase({ adapter: name, config: configs[name] });
     const t = 'bench_' + Date.now();
     const r = { adapter: name };
+    const ids = [];
     for (const [k, v] of [
-      await time('insert', async () => { for (let i = 0; i < N; i++) await db.insert(t, { n: i, name: 'u' + i }); }),
+      await time('insert', async () => { for (let i = 0; i < N; i++) ids.push(await db.insert(t, { n: i, name: 'u' + i })); }),
       await time('selectOne', async () => { for (let i = 0; i < N; i++) await db.selectOne(t, { n: i }); }),
       await time('update', async () => { for (let i = 0; i < N; i++) await db.update(t, { name: 'x' }, { n: i }); }),
-      await time('increment', async () => { for (let i = 0; i < N; i++) await db.increment(t, { n: 1 }, { _id: i + 1 }); }),
+      await time('increment', async () => { for (let i = 0; i < N; i++) await db.increment(t, { n: 1 }, { _id: ids[i] }); }),
       await time('bulkInsert', () => db.bulkInsert(t, Array.from({ length: N * 5 }, (_, i) => ({ n: i, name: 'b' + i })))),
     ]) r[k] = v;
     await db.delete(t, {}).catch(() => {});

@@ -78,17 +78,17 @@ export class PostgreSQLDatabase extends IDatabase {
     }
   }
 
-  async insert(table: string, data: any): Promise<any> {
+  async insert(table: string, data: Record<string, any>): Promise<any> {
     await this.runHooks('beforeInsert', table, data);
-    return this._execute('insert', table, async () => {
+    const id = await this._execute('insert', table, async () => {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING "_id"`;
       const res = await this.query(sql, Object.values(data).map(v => this._serializeValue(v)));
-      const finalData = { _id: res[0]._id, ...data };
-      await this.runHooks('afterInsert', table, finalData);
       return res[0]._id;
     });
+    await this.runHooks('afterInsert', table, { _id: id, ...data });
+    return id;
   }
 
   async update(table: string, data: any, where: any): Promise<number> {
@@ -148,9 +148,9 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute('bulkInsert', table, async () => {
-      await this.ensureTable(table, dataArray[0]);
-      const keys = Object.keys(dataArray[0]);
+    const { keys, sample } = await this.prepareBulk(table, dataArray);
+    const count = await this._execute('bulkInsert', table, async () => {
+      await this.ensureTable(table, sample);
       const cols = keys.map(k => `"${k}"`).join(',');
       const chunk = Math.max(1, Math.floor(60000 / Math.max(1, keys.length))); // pg limit: 65535 params
       const client = await (await this._connectionPromise).connect();
@@ -159,7 +159,7 @@ export class PostgreSQLDatabase extends IDatabase {
         for (let i = 0; i < dataArray.length; i += chunk) {
           const rows = dataArray.slice(i, i + chunk);
           const values: any[] = [];
-          const tuples = rows.map(r => `(${keys.map(k => { values.push(this._serializeValue(r[k])); return `$${values.length}`; }).join(',')})`);
+          const tuples = rows.map(r => `(${keys.map(k => { values.push(r[k] === undefined ? null : this._serializeValue(r[k])); return `$${values.length}`; }).join(',')})`);
           await client.query(`INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')}`, values);
         }
         await client.query('COMMIT');
@@ -171,6 +171,8 @@ export class PostgreSQLDatabase extends IDatabase {
       }
       return dataArray.length;
     });
+    await this.finishBulk(table, dataArray);
+    return count;
   }
 
   async increment(table: string, incs: Record<string, number>, where: any): Promise<number> {

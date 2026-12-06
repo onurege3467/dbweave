@@ -112,10 +112,13 @@ export class MongoDBDatabase extends IDatabase {
 
   async bulkInsert(collection: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute(async () => {
+    await this.prepareBulk(collection, dataArray);
+    const count = await this._execute(async () => {
       const res = await this.db!.collection(collection).insertMany(dataArray);
       return res.insertedCount;
     });
+    await this.finishBulk(collection, dataArray);
+    return count;
   }
 
   async increment(collection: string, incs: Record<string, number>, where: any = {}): Promise<number> {
