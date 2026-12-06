@@ -10,6 +10,8 @@ Only the driver you use needs to be installed. Adapters load on demand.
 npm install dbweave
 ```
 
+Works from both ESM (`import createDatabase from 'dbweave'`) and CommonJS (`require('dbweave')`); both load the same copy.
+
 Then install the driver for your adapter, if it has one:
 
 | Adapter    | Driver                |
