@@ -271,3 +271,47 @@ describe('Review round 4', () => {
     await db.close();
   });
 });
+
+describe('Review round 5', () => {
+  it('JSON bulkInsert keeps an own __proto__ field', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'proto.json') } });
+    await db.bulkInsert('t', [JSON.parse('{"name":"A","__proto__":{"tag":"x"}}')]);
+    const [row] = await db.select('t');
+    expect(Object.prototype.hasOwnProperty.call(row, '__proto__')).toBe(true);
+    await db.close();
+  });
+
+  it('JSON bulkInsert handles very large batches', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'large.json') } });
+    expect(await db.bulkInsert('t', Array.from({ length: 200000 }, (_, i) => ({ i })))).toBe(200000);
+    await db.close();
+  }, 30000);
+
+  it('cache is cleared after a delete that removed nothing', async () => {
+    const file = path.join(tmp, 'cache.json');
+    const a = createDatabase({ adapter: 'json', config: { path: file, cache: { type: 'memory' } } });
+    await a.insert('t', { k: 1 });
+    expect(await a.select('t', { k: 1 })).toHaveLength(1); // cached
+    await (a as any).db.delete('t', { k: 1 });              // removed behind the cache's back
+    expect(await a.delete('t', { k: 1 })).toBe(0);
+    expect(await a.select('t', { k: 1 })).toHaveLength(0);
+    await a.close();
+  });
+});
+
+(livePg ? describe : describe.skip)('Postgres round 5 (live)', () => {
+  it('rejects and rolls back when a trigger skips rows', async () => {
+    const db: any = createDatabase({ adapter: 'postgres', config: {
+      host: process.env.PG_HOST, port: Number(process.env.PG_PORT), username: process.env.PG_USER,
+      password: process.env.PG_PASSWORD, database: process.env.PG_DB } });
+    const t = 'reg5_pg_' + Date.now();
+    await db.insert(t, { name: 'seed' });
+    await db.query(`CREATE FUNCTION ${t}_skip() RETURNS trigger AS $$ BEGIN IF NEW.name = 'skip' THEN RETURN NULL; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await db.query(`CREATE TRIGGER ${t}_trg BEFORE INSERT ON "${t}" FOR EACH ROW EXECUTE FUNCTION ${t}_skip()`);
+    await expect(db.bulkInsert(t, [{ name: 'skip' }, { name: 'keep' }])).rejects.toThrow(/2 rows sent, 1 inserted/);
+    expect((await db.select(t)).map((r: any) => r.name)).toEqual(['seed']);
+    await db.query(`DROP TABLE "${t}"`);
+    await db.query(`DROP FUNCTION ${t}_skip()`);
+    await db.close();
+  });
+});

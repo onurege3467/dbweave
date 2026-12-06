@@ -178,7 +178,8 @@ export class CacheWrapper extends IDatabase {
     const start = Date.now();
     const result = await this.db.update(table, data, where);
     (this.db as any).recordMetric?.('update', table, Date.now() - start);
-    if (result > 0) await this._clearCache(table);
+    // Clear even on 0: another client may have deleted the rows this cache still holds
+    await this._clearCache(table);
     return result;
   }
 
@@ -192,7 +193,8 @@ export class CacheWrapper extends IDatabase {
     const start = Date.now();
     const result = await this.db.delete(table, where);
     (this.db as any).recordMetric?.('delete', table, Date.now() - start);
-    if (result > 0) await this._clearCache(table);
+    // Clear even on 0: another client may have deleted the rows this cache still holds
+    await this._clearCache(table);
     return result;
   }
 

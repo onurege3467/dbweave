@@ -167,6 +167,8 @@ export class PostgreSQLDatabase extends IDatabase {
             const res = await client.query(keys.length
               ? `INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`
               : `INSERT INTO "${table}" DEFAULT VALUES RETURNING "_id"`, values);
+            // A trigger can skip rows; then ids cannot be paired with inputs, so fail and roll back
+            if (res.rows.length !== rows.length) throw new Error(`bulkInsert into "${table}": ${rows.length} rows sent, ${res.rows.length} inserted`);
             res.rows.forEach((r: any, j: number) => inserted.push({ ...rows[j], _id: r._id }));
           }
         }

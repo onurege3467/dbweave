@@ -212,10 +212,13 @@ export class JsonDatabase extends IDatabase {
             if (!Number.isSafeInteger(id)) throw new Error(`JsonDB: next _id for "${table}" exceeds Number.MAX_SAFE_INTEGER`);
           }
           max = Math.max(max, JsonDatabase._num(id));
-          return structuredClone(Object.assign({ _id: id }, data, { _id: id })); // _id first, as in insert()
+          // spread (not Object.assign) keeps an own `__proto__` field; _id stays first, as in insert()
+          const row: Record<string, any> = { _id: id, ...data };
+          row._id = id;
+          return structuredClone(row);
         });
         snapshots = rows.map(r => structuredClone(r)); // hook payloads, unaffected by later writes
-        this.db[table].push(...rows);
+        for (const row of rows) this.db[table].push(row); // no spread: huge batches would exceed the argument limit
         this.maxIds.set(table, max);
         return rows.length;
       });
