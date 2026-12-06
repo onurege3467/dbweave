@@ -23,6 +23,21 @@ Then install the driver for your adapter, if it has one:
 | `mongodb`  | `npm i mongodb`       |
 | `redis` (adapter or cache) | `npm i redis` |
 
+### Tested versions
+
+The full test suite runs in CI against these versions. Anything inside the supported range should work; a new major version of a driver is not supported until it is added here.
+
+| Adapter | Driver: supported range | Driver: tested | Server: tested |
+|---|---|---|---|
+| `sqlite` | `sqlite3` ^5.1.7 | 5.1.7 | bundled |
+| `mysql` | `mysql2` ^3.14.1 | 3.26.1 | MySQL 8.4 |
+| `postgres` | `pg` ^8.14.1 | 8.23.1 | PostgreSQL 16 |
+| `mongodb` | `mongodb` ^6.12.0 | 6.22.0 | MongoDB 7 (replica set for transactions) |
+| `redis` | `redis` ^4.7.0 | 4.7.1 | Redis 7 |
+
+Node.js 18, 20 and 22. To avoid surprises from driver updates, pin the tested version, e.g. `npm i redis@4.7.1`.
+
+
 ## Usage
 
 ```ts
