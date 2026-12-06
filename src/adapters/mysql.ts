@@ -1,4 +1,4 @@
-import { IDatabase } from '../core/IDatabase';
+import { IDatabase, ownValue } from '../core/IDatabase';
 import mysql, { Pool } from "mysql2/promise";
 import { MySQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
@@ -173,7 +173,7 @@ export class MySQLDatabase extends IDatabase {
     const affected = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
       const placeholders = dataArray.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
-      const values = dataArray.flatMap(obj => keys.map(k => obj[k] === undefined ? null : this._serializeValue(obj[k])));
+      const values = dataArray.flatMap(obj => keys.map(k => this._serializeValue(ownValue(obj, k))));
       const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
       return result.affectedRows;
     });

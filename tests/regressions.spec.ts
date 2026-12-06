@@ -147,3 +147,71 @@ const livePg = process.env.TEST_POSTGRES_ENABLED === 'true' && process.env.PG_US
     await db.close();
   });
 });
+
+describe('Review round 3', () => {
+  it('JSON bulk afterInsert receives stored rows with generated ids', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'bulkhook.json') } });
+    const seen: any[] = [];
+    db.on('afterInsert', (_t, row) => { seen.push(row); });
+    await db.bulkInsert('t', [{ a: 1 }, { a: 2 }]);
+    expect(seen.map(r => r._id)).toEqual([1, 2]);
+    await db.close();
+  });
+
+  it('JSON refuses to generate an id beyond MAX_SAFE_INTEGER', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'big.json') } });
+    await db.insert('t', { _id: Number.MAX_SAFE_INTEGER });
+    await expect(db.insert('t', { v: 1 })).rejects.toThrow(/MAX_SAFE_INTEGER/);
+    await db.close();
+  });
+
+  it('SQL bulk ignores inherited properties for rows missing a column', async () => {
+    const db: any = createDatabase({ adapter: 'sqlite', config: { path: path.join(tmp, 'inherit.sqlite') } });
+    await db.bulkInsert('p', [{ constructor: 'x', name: 'A' }, { name: 'B' }]);
+    const b = await db.selectOne('p', { name: 'B' });
+    expect(b.constructor).toBeNull();
+    await db.close();
+  });
+
+  it('SQLite stays usable when WAL cannot be enabled', async () => {
+    const db = createDatabase({ adapter: 'sqlite', config: { path: ':memory:' } }); // in-memory DBs refuse WAL
+    await db.insert('t', { a: 1 });
+    expect(await db.select('t')).toHaveLength(1);
+    await db.close();
+  });
+});
+
+(live ? describe : describe.skip)('Redis round 3 (live)', () => {
+  let db: any;
+  const t = 'reg3_' + Date.now();
+  beforeAll(() => { db = createDatabase({ adapter: 'redis', config: { url: process.env.REDIS_URI!, keyPrefix: 'reg3:' } }); });
+  afterAll(async () => { await db.delete(t, {}); await db.close(); });
+
+  it('sequential id moves into a freed id keep both rows', async () => {
+    await db.insert(t, { _id: 'a', name: 'A' });
+    await db.insert(t, { _id: 'b', name: 'B' });
+    await db.update(t, { _id: 'c' }, { _id: 'b' });
+    await db.update(t, { _id: 'b' }, { _id: 'a' });
+    expect((await db.select(t)).map((r: any) => `${r._id}:${r.name}`).sort()).toEqual(['b:A', 'c:B']);
+  });
+
+  it('rejects incrementing _id on rows keyed by id', async () => {
+    await db.insert(t, { id: 'k', n: 0 });
+    await expect(db.increment(t, { _id: 1 }, { id: 'k' })).rejects.toThrow(/storage id/);
+  });
+});
+
+(livePg ? describe : describe.skip)('Postgres mixed bulk shapes (live)', () => {
+  it('lets the database generate _id for rows that omit it', async () => {
+    const db = createDatabase({ adapter: 'postgres', config: {
+      host: process.env.PG_HOST, port: Number(process.env.PG_PORT), username: process.env.PG_USER,
+      password: process.env.PG_PASSWORD, database: process.env.PG_DB } });
+    const t = 'reg3_pg_' + Date.now();
+    await db.bulkInsert(t, [{ _id: 1000, name: 'explicit' }, { name: 'auto' }, {}, {}]);
+    const rows = await db.select(t);
+    expect(rows).toHaveLength(4);
+    expect(rows.find((r: any) => r.name === 'explicit')._id).toBe(1000);
+    await db.delete(t, {});
+    await db.close();
+  });
+});

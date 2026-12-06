@@ -125,10 +125,9 @@ export class RedisDatabase extends IDatabase {
       });
       const moves = plan.filter(p => p.newId !== p.oldId);
       const write = (m: any) => {
-        for (const p of plan) {
-          if (p.newId !== p.oldId) m.del(this._getKey(table, p.oldId)).sRem(idx, p.oldId);
-          m.set(this._getKey(table, p.newId), JSON.stringify(p.next)).sAdd(idx, p.newId);
-        }
+        // All source removals first, so a later removal cannot delete an earlier move's destination (a->b, b->c)
+        for (const p of plan) if (p.newId !== p.oldId) m.del(this._getKey(table, p.oldId)).sRem(idx, p.oldId);
+        for (const p of plan) m.set(this._getKey(table, p.newId), JSON.stringify(p.next)).sAdd(idx, p.newId);
         return m.exec();
       };
       if (!moves.length) { await write(this.client!.multi()); return rows.length; }
@@ -184,7 +183,7 @@ export class RedisDatabase extends IDatabase {
       const rows = await this._find(table, where);
       for (const r of rows) {
         const f = this._idField(r);
-        if (f in incs) throw new Error(`Cannot increment "${f}": it is the row's storage id in "${table}"`);
+        if ('_id' in incs || f in incs) throw new Error(`Cannot increment "${'_id' in incs ? '_id' : f}": it is the row's storage id in "${table}"`);
       }
       const arg = JSON.stringify(incs);
       await Promise.all(rows.map(r => this.client!.eval(RedisDatabase.INCR_LUA, { keys: [this._getKey(table, this._rowId(r))], arguments: [arg] })));

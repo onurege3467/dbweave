@@ -1,4 +1,4 @@
-import { IDatabase } from '../core/IDatabase';
+import { IDatabase, ownValue } from '../core/IDatabase';
 import sqlite3 from 'sqlite3';
 import fs from 'fs';
 import path from 'path';
@@ -26,7 +26,8 @@ export class SQLiteDatabase extends IDatabase {
     this.db = new sqlite3.Database(config.path, (err) => {
       if (err) return failed(err);
       if (config.wal === false) return opened();
-      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;', e => e ? failed(e) : opened());
+      // WAL is an optimization: if it cannot be enabled, keep the current journal mode
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;', () => opened());
     });
   }
 
@@ -149,7 +150,7 @@ export class SQLiteDatabase extends IDatabase {
           // A failed prepare never calls the run/finalize callbacks, so reject right here
           const stmt = this.db.prepare(`INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, e => e && reject(e));
           try {
-            for (const d of dataArray) stmt.run(keys.map(k => d[k] === undefined ? null : typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), keep);
+            for (const d of dataArray) stmt.run(keys.map(k => { const v = ownValue(d, k); return v !== null && typeof v === 'object' ? JSON.stringify(v) : v; }), keep);
           } catch (e) {
             keep(e); // e.g. JSON.stringify on a circular value; stop queuing rows
           } finally {

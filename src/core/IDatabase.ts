@@ -1,5 +1,9 @@
 import { telemetry } from './telemetry';
 
+/** A row's own value for `key`; missing, inherited or undefined values become null. */
+export const ownValue = (row: Record<string, any>, key: string): any =>
+  Object.prototype.hasOwnProperty.call(row, key) && row[key] !== undefined ? row[key] : null;
+
 export type HookType = 'beforeInsert' | 'afterInsert' | 'beforeUpdate' | 'afterUpdate' | 'beforeDelete' | 'afterDelete';
 export type HookFunction = (table: string, data: any) => Promise<void> | void;
 

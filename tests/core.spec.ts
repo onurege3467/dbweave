@@ -121,10 +121,13 @@ describe('dbweave', () => {
   });
 
   describe('🧪 Data Seeder', () => {
+    const seedFile = path.join(fs.mkdtempSync(path.join(require('os').tmpdir(), 'dbweave-seed-')), 'seed.json');
+    afterAll(() => fs.rmSync(path.dirname(seedFile), { recursive: true, force: true }));
+
     test('should seed mock data based on schema', async () => {
       const seederDb = database.createDatabase({
         adapter: 'json',
-        config: { path: './seed_test.json' } // Updated to use 'path'
+        config: { path: seedFile }
       });
 
       const seeder = new database.DataSeeder(seederDb);
@@ -140,7 +143,6 @@ describe('dbweave', () => {
       expect(rows[0].email).toContain('@');
 
       await seederDb.close();
-      if (fs.existsSync('./seed_test.json')) fs.unlinkSync('./seed_test.json');
     });
   });
 });

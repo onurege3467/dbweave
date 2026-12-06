@@ -48,7 +48,7 @@ export class JsonDatabase extends IDatabase {
   /** Numeric value of an id ("7" counts as 7, so generated ids never collide with it). */
   private static _num(id: any): number {
     const n = typeof id === 'number' ? id : typeof id === 'string' && id.trim() !== '' ? Number(id) : NaN;
-    return Number.isFinite(n) ? n : 0;
+    return Number.isSafeInteger(n) ? n : 0; // ids outside the safe range never seed the counter
   }
 
   private _maxId(table: string): number {
@@ -69,6 +69,7 @@ export class JsonDatabase extends IDatabase {
 
   private _nextId(table: string): number {
     const next = this._maxId(table) + 1;
+    if (!Number.isSafeInteger(next)) throw new Error(`JsonDB: next _id for "${table}" exceeds Number.MAX_SAFE_INTEGER`);
     this.maxIds.set(table, next);
     return next;
   }
@@ -197,6 +198,7 @@ export class JsonDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     if (!dataArray.length) return 0;
     await this.prepareBulk(table, dataArray);
+    const stored: Record<string, any>[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table);
       return this._queueRequest(() => {
@@ -204,11 +206,12 @@ export class JsonDatabase extends IDatabase {
           const row = { _id: data._id ?? this._nextId(table), ...data };
           this._seenId(table, row._id);
           this.db[table].push(row);
+          stored.push(row);
         }
         return dataArray.length;
       });
     });
-    await this.finishBulk(table, dataArray);
+    await this.finishBulk(table, stored.map(r => structuredClone(r)));
     return count;
   }
 

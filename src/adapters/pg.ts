@@ -1,4 +1,4 @@
-import { IDatabase } from '../core/IDatabase';
+import { IDatabase, ownValue } from '../core/IDatabase';
 import { Pool } from 'pg';
 import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
@@ -137,22 +137,36 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    const { keys, sample } = await this.prepareBulk(table, dataArray);
+    const { sample } = await this.prepareBulk(table, dataArray);
     const inserted: any[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
-      const cols = keys.map(k => `"${k}"`).join(',');
-      const chunk = Math.max(1, Math.floor(60000 / Math.max(1, keys.length))); // pg limit: 65535 params
+      // Group rows by the columns they actually set: an absent column keeps its database default
+      // (e.g. SERIAL _id) instead of being sent as NULL.
+      const groups = new Map<string, { keys: string[]; rows: any[] }>();
+      for (const r of dataArray) {
+        const keys = Object.keys(r).filter(k => r[k] !== undefined);
+        const sig = JSON.stringify(keys);
+        if (!groups.has(sig)) groups.set(sig, { keys, rows: [] });
+        groups.get(sig)!.rows.push(r);
+      }
       const client = await (await this._connectionPromise).connect();
       inserted.length = 0;
       try {
         await client.query('BEGIN');
-        for (let i = 0; i < dataArray.length; i += chunk) {
-          const rows = dataArray.slice(i, i + chunk);
-          const values: any[] = [];
-          const tuples = rows.map(r => `(${keys.map(k => { values.push(r[k] === undefined ? null : this._serializeValue(r[k])); return `$${values.length}`; }).join(',')})`);
-          const res = await client.query(`INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`, values);
-          res.rows.forEach((r: any, j: number) => inserted.push({ _id: r._id, ...rows[j] }));
+        for (const { keys, rows: group } of groups.values()) {
+          const cols = keys.map(k => `"${k}"`).join(',');
+          // pg allows 65535 params per statement; rows with no columns go one by one (DEFAULT VALUES)
+          const chunk = keys.length ? Math.floor(60000 / keys.length) : 1;
+          for (let i = 0; i < group.length; i += chunk) {
+            const rows = group.slice(i, i + chunk);
+            const values: any[] = [];
+            const tuples = rows.map(r => `(${keys.map(k => { values.push(this._serializeValue(ownValue(r, k))); return `$${values.length}`; }).join(',')})`);
+            const res = await client.query(keys.length
+              ? `INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`
+              : `INSERT INTO "${table}" DEFAULT VALUES RETURNING "_id"`, values);
+            res.rows.forEach((r: any, j: number) => inserted.push({ _id: r._id, ...rows[j] }));
+          }
         }
         await client.query('COMMIT');
       } catch (e) {
