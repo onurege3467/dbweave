@@ -140,9 +140,11 @@ export function likeToRegExp(pattern: string): RegExp {
  * resumes from the last %, so it is O(text × pattern) worst case. `_` is one code point.
  */
 export function likeMatcher(pattern: string): (s: string) => boolean {
-  const p = Array.from(pattern.toLowerCase().replace(/%+/g, '%'));
+  // split first, then fold each code point: '_' stays one original character even when its lowercase is longer
+  const fold = (t: string) => Array.from(t, c => c.toLowerCase());
+  const p = fold(pattern.replace(/%+/g, '%'));
   return (text: string) => {
-    const s = Array.from(text.toLowerCase());
+    const s = fold(text);
     let i = 0, j = 0, star = -1, mark = 0;
     while (i < s.length) {
       if (j < p.length && p[j] !== '%' && (p[j] === '_' || p[j] === s[i])) { i++; j++; }
@@ -360,7 +362,8 @@ export function sqlTail(opts: SelectOptions | undefined, d: SqlDialect): string 
       const nulls = `CASE WHEN ${col} IS NULL THEN 1 ELSE 0 END, `;
       if (!d.num) return nulls + `${col} ${up}`;
       const n = d.num(col);
-      return nulls + `CASE WHEN ${n} IS NULL THEN 1 ELSE 0 END ${up}, ${n} ${up}, ${col} ${up}`;
+      // raw text order only among non-numbers: equal numbers ('2', '02') fall through to the next key
+      return nulls + `CASE WHEN ${n} IS NULL THEN 1 ELSE 0 END ${up}, ${n} ${up}, CASE WHEN ${n} IS NULL THEN ${col} END ${up}`;
     }).join(', ');
   }
   const limit = nonNegInt(opts.limit, 'limit'), offset = nonNegInt(opts.offset, 'offset');

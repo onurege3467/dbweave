@@ -104,10 +104,13 @@ export class ToonDatabase extends IDatabase {
     if (!this.isDirty || this.txActive) return;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
+    // later writes mark it dirty again, so a change made while writing is never lost
+    const data = stringify(this.db);
+    this.isDirty = false;
     try {
-      await fs.writeFile(this.filePath, stringify(this.db));
-      this.isDirty = false;
+      await fs.writeFile(this.filePath, data);
     } catch (error) {
+      this.isDirty = true;
       console.error("ToonDB save error:", error);
     }
   }
@@ -160,7 +163,7 @@ export class ToonDatabase extends IDatabase {
     await this._gate();
     if (!Array.isArray(this.db[table])) {
       return this._queueRequest(() => {
-        this.db[table] = [];
+        if (!Array.isArray(this.db[table])) this.db[table] = [];
       });
     }
   }

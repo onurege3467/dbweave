@@ -26,6 +26,8 @@ export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
   private _ready: Promise<void>;
   private _schema = new SchemaCache();
+  /** True while a transaction holds the connection. */
+  private _txOpen = false;
 
   constructor(config: SQLiteConfig) {
     super();
@@ -46,7 +48,8 @@ export class SQLiteDatabase extends IDatabase {
   }
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
-    await this._ready;
+    // re-check after waking: a transaction may have opened between the wait and this statement
+    do await this._ready; while (this._txOpen && this._txHooks === null);
     const start = Date.now();
     const res = await fn().catch(e => {
       // Table changed outside dbweave: drop cached schema and retry once
@@ -73,12 +76,15 @@ export class SQLiteDatabase extends IDatabase {
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
     let tx!: this;
     const res = await this.exclusive('_ready', async open => {
-      await this.query('BEGIN IMMEDIATE');
-      tx = this.txView({ _ready: open });
-      return this.runTx(tx, fn, () => this.query('COMMIT'), () => {
-        this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
-        return this.query('ROLLBACK').catch(() => {});
-      });
+      this._txOpen = true;
+      try {
+        await this.query('BEGIN IMMEDIATE');
+        tx = this.txView({ _ready: open });
+        return await this.runTx(tx, fn, () => this.query('COMMIT'), () => {
+          this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
+          return this.query('ROLLBACK').catch(() => {});
+        });
+      } finally { this._txOpen = false; }
     });
     await this.afterCommit(tx);
     return res;
@@ -177,10 +183,18 @@ export class SQLiteDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
+    // beforeInsert hooks run first, outside the gate, so they may use the database
+    const prep = await this.prepareBulk(table, dataArray);
     // One connection: alone, a batch runs as its own transaction so no other statement can join it
-    if (this._txHooks === null) return this.transaction(tx => tx.bulkInsert(table, dataArray));
-    const { keys, sample } = await this.prepareBulk(table, dataArray);
-    const count = await this._execute('bulkInsert', table, async () => {
+    const count = this._txHooks === null
+      ? await this.transaction<number>(tx => (tx as any)._bulkWrite(table, dataArray, prep))
+      : await this._bulkWrite(table, dataArray, prep);
+    await this.finishBulk(table, dataArray); // after commit when standalone
+    return count;
+  }
+
+  private async _bulkWrite(table: string, dataArray: any[], { keys, sample }: { keys: string[]; sample: Record<string, any> }): Promise<number> {
+    return this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
       // A savepoint works both alone and inside a transaction
       await this.query('SAVEPOINT dbweave_bulk');
@@ -208,8 +222,6 @@ export class SQLiteDatabase extends IDatabase {
         throw error;
       }
     });
-    await this.finishBulk(table, dataArray);
-    return count;
   }
 
   async increment(table: string, incs: any, where: any): Promise<number> {
@@ -239,7 +251,7 @@ export class SQLiteDatabase extends IDatabase {
 
   private _serializeValue(v: any): any {
     if (v === undefined) return null;
-    if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
+    if (v instanceof Date) return v.toISOString(); // full UTC ISO, as every other adapter stores it
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 

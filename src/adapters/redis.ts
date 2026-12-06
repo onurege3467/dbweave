@@ -1,5 +1,5 @@
 import { IDatabase } from '../core/IDatabase';
-import { createClient, RedisClientType } from 'redis';
+import { createClient, RedisClientType, WatchError } from 'redis';
 import { RedisConfig } from '../core/types';
 import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
@@ -48,55 +48,6 @@ export class RedisDatabase extends IDatabase {
     this.recordMetric(op, table, Date.now() - start);
     return res;
   }
-
-  /** ARGV: increments, row id, then one index-key prefix per indexed field being incremented. */
-  private static readonly INCR_LUA = `
-    -- A value's index form, as JavaScript's String(v) writes it (numbers: shortest round-trip digits)
-    local function jsnum(x)
-      if x ~= x then return 'NaN' end
-      if x == math.huge then return 'Infinity' elseif x == -math.huge then return '-Infinity' end
-      if x == 0 then return '0' end
-      local s
-      for p = 0, 16 do s = string.format('%.' .. p .. 'e', x); if tonumber(s) == x then break end end
-      local sign, int, frac, exp = string.match(s, '^(-?)(%d)%.?(%d*)e([-+]%d+)$')
-      local digits = string.gsub(int .. frac, '0+$', '')
-      if digits == '' then digits = '0' end
-      local e, n = tonumber(exp), #digits
-      if e >= 21 or e <= -7 then
-        local m = string.sub(digits, 1, 1)
-        if n > 1 then m = m .. '.' .. string.sub(digits, 2) end
-        return sign .. m .. 'e' .. (e >= 0 and '+' or '-') .. math.abs(e)
-      elseif e >= n - 1 then return sign .. digits .. string.rep('0', e - n + 1)
-      elseif e >= 0 then return sign .. string.sub(digits, 1, e + 1) .. '.' .. string.sub(digits, e + 2)
-      else return sign .. '0.' .. string.rep('0', -e - 1) .. digits end
-    end
-    -- nil for values whose form Lua cannot reproduce (tables) or that are not indexed (null)
-    local function ixform(v)
-      local t = type(v)
-      if t == 'number' then return jsnum(v) end
-      if t == 'string' then return v end
-      if t == 'boolean' then return tostring(v) end
-      return nil
-    end
-    local val = redis.call('get', KEYS[1])
-    if not val then return 0 end
-    local data = cjson.decode(val)
-    local incs = cjson.decode(ARGV[1])
-    local idx = cjson.decode(ARGV[3])
-    for k, v in pairs(incs) do
-      local old = data[k]
-      data[k] = (tonumber(old) or 0) + v
-      if idx[k] then
-        local f = ixform(old)
-        if f then redis.call('srem', idx[k] .. f, ARGV[2]) end -- a table's old entry stays: extra candidates are filtered on read
-      end
-    end
-    local enc = cjson.encode(data)
-    -- index the value as stored (cjson may round it), which is what readers will see
-    local stored = cjson.decode(enc)
-    for k, p in pairs(idx) do redis.call('sadd', p .. ixform(stored[k]), ARGV[2]) end
-    redis.call('set', KEYS[1], enc)
-    return 1`;
 
   /** Removes ARGV[1] from index set KEYS[2] unless row KEYS[1] still has value ARGV[2] in field ARGV[3]. */
   private static readonly STALE_LUA = `
@@ -148,6 +99,8 @@ export class RedisDatabase extends IDatabase {
    */
   private _ixVal(v: any): string | null {
     if (v instanceof Date) return v.toISOString();
+    // objects and arrays as readers get them back (Dates inside become ISO text)
+    if (v !== null && typeof v === 'object') v = JSON.parse(JSON.stringify(v));
     return v == null ? null : String(v);
   }
   /** Indexed fields of a table (own config entries only: a table named `constructor` has none). */
@@ -314,7 +267,10 @@ export class RedisDatabase extends IDatabase {
     return rows.length;
   }
 
-  /** Atomic per-row increment via Lua (rows are stored as JSON). */
+  /**
+   * Atomic per-row increment: read, change and write under WATCH, retried if the row changed meanwhile.
+   * Other fields are written back exactly as stored, and indexes follow the stored values.
+   */
   async increment(table: string, incs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
     return this._execute('increment', table, async () => {
       const rows = await this._find(table, where);
@@ -322,16 +278,29 @@ export class RedisDatabase extends IDatabase {
         const f = this._idField(r);
         if ('_id' in incs || f in incs) throw new Error(`Cannot increment "${'_id' in incs ? '_id' : f}": it is the row's storage id in "${table}"`);
       }
-      const arg = JSON.stringify(incs);
-      const ix: Record<string, string> = {};
-      for (const f of this._ixFields(table)) if (Object.prototype.hasOwnProperty.call(incs, f)) ix[f] = this._ixPrefix(table, f);
-      const ixArg = JSON.stringify(ix);
-      await Promise.all(rows.map(r => {
-        const id = this._rowId(r);
-        return this.client!.eval(RedisDatabase.INCR_LUA, { keys: [this._getKey(table, id)], arguments: [arg, id, ixArg] });
-      }));
+      await Promise.all(rows.map(r => this._incrRow(table, this._rowId(r), incs)));
       return rows.length;
     });
+  }
+
+  private async _incrRow(table: string, id: string, incs: Record<string, number>): Promise<void> {
+    const key = this._getKey(table, id);
+    for (;;) {
+      try {
+        return await this.client!.executeIsolated(async iso => {
+          await iso.watch(key);
+          const raw = await iso.get(key);
+          if (!raw) { await iso.unwatch(); return; }
+          const row = JSON.parse(raw), next = { ...row };
+          for (const f of Object.keys(incs)) next[f] = (Number(row[f]) || 0) + incs[f];
+          const m = iso.multi();
+          this._ixWrite(m, table, row, id, 'sRem');
+          m.set(key, JSON.stringify(next));
+          this._ixWrite(m, table, next, id, 'sAdd');
+          await m.exec();
+        });
+      } catch (e) { if (!(e instanceof WatchError)) throw e; }
+    }
   }
 
   async decrement(table: string, decs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {

@@ -108,7 +108,9 @@ export class MySQLDatabase extends IDatabase {
    */
   private async _ddl(sql: string, table: string): Promise<void> {
     if (this._txHooks === null) { await this.query(sql); return; }
-    const conn = await (await this._ownPool()).getConnection();
+    // A dedicated connection, outside the pool: transactions holding every pool slot cannot starve it
+    const c = this.config;
+    const conn = await mysql.createConnection({ host: c.host || 'localhost', port: c.port || 3306, user: c.username, password: c.password, database: c.database, connectTimeout: 5000 });
     try {
       await conn.query('SET SESSION lock_wait_timeout = 5');
       await conn.query(sql);
@@ -116,14 +118,8 @@ export class MySQLDatabase extends IDatabase {
       if (e?.code !== 'ER_LOCK_WAIT_TIMEOUT') throw e;
       throw new Error(`Cannot change the schema of "${table}" inside a transaction that already used it (MySQL DDL needs the table lock); write a row with these columns before the transaction`);
     } finally {
-      await conn.query('SET SESSION lock_wait_timeout = DEFAULT').catch(() => {});
-      conn.release();
+      await conn.end().catch(() => conn.destroy());
     }
-  }
-
-  /** The adapter's pool, also from a transaction view (whose connection promise is its connection). */
-  private async _ownPool(): Promise<Pool> {
-    return this.pool ?? (await this._connectionPromise);
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
@@ -261,7 +257,7 @@ export class MySQLDatabase extends IDatabase {
 
   private _serializeValue(v: any): any {
     if (v === undefined) return null;
-    if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
+    if (v instanceof Date) return v.toISOString(); // full UTC ISO, as every other adapter stores it
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 

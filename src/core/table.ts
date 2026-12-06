@@ -47,14 +47,14 @@ export class Table<T extends object> {
   select<K extends Key<T>>(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T> & { fields: K[] }): Promise<Pick<T, K>[]>;
   select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T> & { fields?: undefined }): Promise<T[]>;
   /** Options that may or may not project: any field can be absent. */
-  select(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T>): Promise<Partial<T>[]>;
+  select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<Partial<T>[]>;
   select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<any[]> {
     return this.db.select(this.name, where as any, options as any);
   }
 
   selectOne<K extends Key<T>>(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T> & { fields: K[] }): Promise<Pick<T, K> | null>;
   selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T> & { fields?: undefined }): Promise<T | null>;
-  selectOne(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T>): Promise<Partial<T> | null>;
+  selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<Partial<T> | null>;
   selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<any> {
     return this.db.selectOne(this.name, where as any, options as any);
   }

@@ -79,7 +79,7 @@ describe('query core', () => {
   it('builds ORDER BY / LIMIT / OFFSET', () => {
     expect(sqlColumns({ fields: ['a', 'b'] }, dialect)).toBe('"a", "b"');
     expect(sqlTail({ orderBy: { a: 'desc' }, limit: 5, offset: 10 }, dialect)).toBe(
-      ' ORDER BY CASE WHEN "a" IS NULL THEN 1 ELSE 0 END, CASE WHEN CAST("a" AS REAL) IS NULL THEN 1 ELSE 0 END DESC, CAST("a" AS REAL) DESC, "a" DESC LIMIT 5 OFFSET 10');
+      ' ORDER BY CASE WHEN "a" IS NULL THEN 1 ELSE 0 END, CASE WHEN CAST("a" AS REAL) IS NULL THEN 1 ELSE 0 END DESC, CAST("a" AS REAL) DESC, CASE WHEN CAST("a" AS REAL) IS NULL THEN "a" END DESC LIMIT 5 OFFSET 10');
     expect(sqlTail({ offset: 2 }, { ...dialect, noLimit: '-1' })).toBe(' LIMIT -1 OFFSET 2');
   });
 
@@ -115,6 +115,8 @@ describe('query core', () => {
     expect(likeMatcher('a%b%c')('aXbYc')).toBe(true);
     expect(likeMatcher('a%b%c')('aXcYb')).toBe(false);
     expect(likeMatcher('_')('😀')).toBe(true); // one code point
+    expect(likeMatcher('_')('İ')).toBe(true); // lowercases to two code points, still one character
+    expect(likeMatcher('a_b')('aİb')).toBe(true);
     expect(likeMatcher('')('')).toBe(true);
     expect(likeMatcher('%')('')).toBe(true);
     expect(likeToRegExp('%%a%%').source).toBe('^.*a.*$');

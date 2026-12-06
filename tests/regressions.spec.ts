@@ -374,3 +374,47 @@ describe('Review round 6: transactions', () => {
     await db.close();
   });
 });
+
+describe('Review round 7', () => {
+  it('ZPack: a committed insert survives a reopen without close()', async () => {
+    const file = path.join(tmp, 'commit-footer.zpack');
+    const a = new ZPackDatabase(file, { autoFlush: false });
+    await a.open(); await a.insert({ t: 'u', _id: '1', v: 'first' }); await a.close();
+    const b = new ZPackDatabase(file, { autoFlush: false });
+    await b.open();
+    await b.begin();
+    const id = await b.insert({ t: 'u', _id: '2', v: 'second' });
+    await b.commit(); // no close(): as if the process died here
+    const c = new ZPackDatabase(file);
+    await c.open();
+    expect(await c.get(id)).toMatchObject({ v: 'second' });
+    expect(c.keys()).toHaveLength(2);
+    await c.close();
+  });
+
+  it('ZPack: the text "null" does not find null values through an index', async () => {
+    const db = createDatabase({ adapter: 'zpack', config: { path: path.join(tmp, 'nullix.zpack'), indexFields: { u: ['tag'] } } } as any);
+    await db.insert('u', { tag: null, k: 'a' });
+    await db.insert('u', { tag: 'null', k: 'b' });
+    expect((await db.select('u', { tag: 'null' })).map((r: any) => r.k)).toEqual(['b']);
+    await db.close();
+  });
+
+  it('CacheWrapper: a write clears selectOne results too', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c7.json') }, cache: { type: 'memory' } } as any);
+    await db.insert('t', { k: 1, v: 'old' });
+    expect((await db.selectOne('t', { k: 1 })).v).toBe('old');
+    await db.update('t', { v: 'new' }, { k: 1 });
+    expect((await db.selectOne('t', { k: 1 })).v).toBe('new');
+    await db.close();
+  });
+
+  it('SQLite: bulkInsert beforeInsert hooks may use the database', async () => {
+    const db = createDatabase({ adapter: 'sqlite', config: { path: path.join(tmp, 'hook.sqlite') } } as any);
+    await db.insert('t', { name: 'seed' });
+    db.on('beforeInsert', async (table: string, row: any) => { if (table === 't') row.seen = await db.count('t'); });
+    await db.bulkInsert('t', [{ name: 'a' }, { name: 'b' }]);
+    expect((await db.select('t', { name: 'a' }))[0].seen).toBe(1);
+    await db.close();
+  }, 10000);
+});

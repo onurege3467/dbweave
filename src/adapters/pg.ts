@@ -57,7 +57,11 @@ export class PostgreSQLDatabase extends IDatabase {
     let res: R;
     try {
       await client.query('BEGIN');
-      res = await this.runTx(tx, fn, () => client.query('COMMIT'), () => {
+      res = await this.runTx(tx, fn, async () => {
+        // after an error inside (even one fn caught), Postgres answers COMMIT with ROLLBACK
+        const r = await client.query('COMMIT');
+        if (r.command !== 'COMMIT') throw new Error('Transaction was aborted by an earlier error and rolled back');
+      }, () => {
         this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
         return client.query('ROLLBACK').catch(() => {});
       });

@@ -411,7 +411,7 @@ describe('Database Adapters Integration Tests', () => {
             await tx.insert(txTable, { name: 'p' + i, n: before });
           })));
           expect(await db.count(txTable)).toBe(4);
-          if (['SQLite', 'JSON', 'TOON', 'ZPack'].includes(name)) {
+          if (['SQLite', 'JSON Database', 'TOON', 'ZPack'].includes(name)) {
             // serialized: each transaction saw the one before it
             const ns = (await db.select(txTable, { name: { $like: 'p%' } })).map((r: any) => Number(r.n)).sort();
             expect(ns).toEqual([1, 2, 3]);

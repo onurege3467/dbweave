@@ -115,8 +115,11 @@ export class JsonDatabase extends IDatabase {
     if (!this.isDirty || this.txActive) return;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
-    try { await fs.writeFile(this.filePath, this._serialize()); this.isDirty = false; }
-    catch (error) { console.error("JsonDB save error:", error); }
+    // later writes mark it dirty again, so a change made while writing is never lost
+    const data = this._serialize();
+    this.isDirty = false;
+    try { await fs.writeFile(this.filePath, data); }
+    catch (error) { this.isDirty = true; console.error("JsonDB save error:", error); }
   }
 
   private flushSync(): void {
@@ -162,7 +165,7 @@ export class JsonDatabase extends IDatabase {
 
     async ensureTable(table: string): Promise<void> {
     await this._gate();
-    if (!this.db[table]) { return this._queueRequest(() => { this.db[table] = []; }); }
+    if (!this.db[table]) { return this._queueRequest(() => { if (!this.db[table]) this.db[table] = []; }); }
   }
 
   async insert(table: string, data: Record<string, any>): Promise<number> {

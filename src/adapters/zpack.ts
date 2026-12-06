@@ -188,6 +188,7 @@ export class ZPackDatabase {
       this._ensureOpen();
       const fh = await fsp.open(this._txPath, 'w');
       try { await fh.writeFile(String(this.fileSize)); await fh.sync(); } finally { await fh.close(); }
+      await this._syncDir(); // the marker's directory entry is durable before any data write
       this._inTx = true;
       return {
         fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
@@ -199,9 +200,10 @@ export class ZPackDatabase {
   /** Makes the transaction's writes durable, then drops the undo marker. */
   commit(): Promise<void> {
     return this._enqueue(async () => {
+      // a current footer, so the next open finds the committed rows even without close()
+      await this._internalWriteFooter();
       await this.fd!.sync();
-      await fsp.unlink(this._txPath);
-      this._inTx = false;
+      await this._dropMarker();
     });
   }
 
@@ -211,9 +213,31 @@ export class ZPackDatabase {
       await this.fd!.sync();
       this.fileSize = s.fileSize; this._contentEnd = s.contentEnd; this._nextId = s.nextId;
       this.index = new Map(s.index); this.deleted = new Set(s.deleted);
-      await fsp.unlink(this._txPath).catch(() => {});
-      this._inTx = false;
+      await this._dropMarker();
     });
+  }
+
+  /**
+   * Removes the undo marker. If that fails, the instance refuses writes: a stale marker would make
+   * the next open truncate rows written after it.
+   */
+  private async _dropMarker(): Promise<void> {
+    try { await fsp.unlink(this._txPath); }
+    catch (e: any) { if (e.code !== 'ENOENT') { this._staleMarker = true; throw e; } }
+    await this._syncDir();
+    this._inTx = false;
+  }
+  private _staleMarker = false;
+
+  /**
+   * Syncs the directory so the marker's creation or removal survives a crash. Where directories
+   * cannot be synced (e.g. Windows) this is skipped, and crash safety is only as good as the OS's.
+   */
+  private async _syncDir(): Promise<void> {
+    let d: fs.promises.FileHandle | undefined;
+    try { d = await fsp.open(path.dirname(this.filePath), 'r'); await d.sync(); }
+    catch (e: any) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF', 'EACCES'].includes(e.code)) throw e; }
+    finally { await d?.close(); }
   }
 
   /** After a crash inside a transaction: cut the file back to its committed length. */
@@ -228,6 +252,7 @@ export class ZPackDatabase {
   private _ensureOpen(): void {
     if (!this.fd) throw new Error("ZPackDatabase: önce 'open()' çağrılmalı.");
     if (this._closed) throw new Error("ZPackDatabase: dosya kapalı.");
+    if (this._staleMarker) throw new Error(`ZPackDatabase: could not remove ${this._txPath}; remove it and reopen`);
   }
   private _enqueue<T>(taskFn: () => Promise<T>): Promise<T> {
     this._writeQueue = this._writeQueue.then(taskFn, taskFn);
@@ -395,8 +420,9 @@ export class ZPackAdapter extends IDatabase {
     let tx!: this;
     const res = await this.exclusive('_executing', async () => {
       await this.initPromise;
-      const file = await this.db.begin();
+      // snapshot first: if it fails, no undo marker exists yet
       const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary });
+      const file = await this.db.begin();
       tx = this.txView({ _executing: Promise.resolve() });
       return this.runTx(tx, fn, () => this.db.commit(), async () => {
         await this.db.rollback(file);
@@ -487,8 +513,9 @@ export class ZPackAdapter extends IDatabase {
     for (const field of fields) {
       if (!tableIndex.has(field)) tableIndex.set(field, new Map());
       const fieldMap = tableIndex.get(field)!;
-      if (oldData && oldData[field] !== undefined) fieldMap.get(String(oldData[field]))?.delete(logicalId);
-      if (data[field] !== undefined) {
+      // null/missing is never indexed, so the text 'null' only finds rows that hold it
+      if (oldData && oldData[field] != null) fieldMap.get(String(oldData[field]))?.delete(logicalId);
+      if (data[field] != null) {
         const newVal = String(data[field]);
         if (!fieldMap.has(newVal)) fieldMap.set(newVal, new Set());
         fieldMap.get(newVal)!.add(logicalId);
