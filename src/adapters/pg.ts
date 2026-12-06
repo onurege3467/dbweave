@@ -12,8 +12,6 @@ export class PostgreSQLDatabase extends IDatabase {
   private pool: Pool | null = null;
   private _connected: boolean = false;
   private _schema = new SchemaCache();
-  /** Columns created from a null sample (as TEXT): reads and null writes must not fix their type. */
-  private _untyped = new Set<string>();
   private _connectionPromise: Promise<Pool>;
 
   constructor(config: PostgreSQLConfig) {
@@ -82,7 +80,6 @@ export class PostgreSQLDatabase extends IDatabase {
         const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} ${this._getColumnType(data[k])}`);
         await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} ("_id" SERIAL PRIMARY KEY${defs.length ? ', ' + defs.join(',') : ''})`);
         this._schema.set(table, ['_id', ...keys]);
-        this._markUntyped(table, keys, data);
         return;
       }
       this._schema.set(table, existing.map((c: any) => c.column_name));
@@ -92,32 +89,11 @@ export class PostgreSQLDatabase extends IDatabase {
       await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN IF NOT EXISTS ${qi(key)} ${this._getColumnType(data[key])}`);
       this._schema.add(table, key);
     }
-    this._markUntyped(table, missing, data);
-  }
-
-  private _markUntyped(table: string, keys: string[], data: any): void {
-    if (this._txHooks !== null) return; // a transaction's columns may roll back; they stay TEXT
-    for (const k of keys) if (k !== '_id' && data[k] == null) this._untyped.add(table + '\0' + k);
-  }
-
-  /** Gives a null-sampled column the type of its first real value, while it still holds no value. */
-  private async _retype(table: string, data: any): Promise<void> {
-    if (!this._untyped.size || this._txHooks !== null) return;
-    for (const k of Object.keys(data)) {
-      const id = table + '\0' + k, type = this._getColumnType(data[k]);
-      if (!this._untyped.has(id) || type === 'TEXT') continue;
-      this._untyped.delete(id);
-      const t = qi(table), c = qi(k);
-      await this.query(`DO $dbweave$ BEGIN LOCK TABLE ${t} IN ACCESS EXCLUSIVE MODE;
-        IF NOT EXISTS (SELECT 1 FROM ${t} WHERE ${c} IS NOT NULL) THEN ALTER TABLE ${t} ALTER COLUMN ${c} TYPE ${type} USING NULL; END IF; END $dbweave$`)
-        .catch(() => {}); // the column keeps TEXT; writes still work
-    }
   }
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
     await this.runHooks('beforeInsert', table, data);
     const id = await this._execute('insert', table, async () => {
-      await this._retype(table, data);
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING "_id"`;
@@ -131,7 +107,6 @@ export class PostgreSQLDatabase extends IDatabase {
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
-      await this._retype(table, data); // written values only, never filter samples
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const dataKeys = Object.keys(data);
       const set = dataKeys.map((k, i) => `${qi(k)} = $${i + 1}`).join(",");
@@ -198,7 +173,6 @@ export class PostgreSQLDatabase extends IDatabase {
     const { sample } = await this.prepareBulk(table, dataArray);
     const inserted: any[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
-      await this._retype(table, sample);
       await this.ensureTable(table, sample);
       // Runs of consecutive rows with the same own columns share one INSERT (input order is kept).
       // An omitted column keeps its database default; an explicit undefined is NULL, except _id,
@@ -251,7 +225,8 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const incKeys = Object.keys(incs);
-      const set = incKeys.map((f, i) => `${qi(f)} = ${qi(f)} + $${i + 1}`).join(',');
+      // numeric value of any column type (TEXT included; non-numbers count as 0, as in memory), cast back on assignment
+      const set = incKeys.map((f, i) => `${qi(f)} = COALESCE(${this._dialect.num!(qi(f))}, 0) + $${i + 1}::numeric`).join(',');
       const { whereClause, values } = this._buildWhereClause(where, incKeys.length);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const pool = await this._connectionPromise;

@@ -486,7 +486,14 @@ describe('Review round 9', () => {
     await db.select(t, {}, { fields: ['score'] });
     await db.insert(t, { score: 10 });
     await db.increment(t, { score: 5 }, {});
-    expect((await db.selectOne(t, {})).score).toBe(15);
+    expect(Number((await db.selectOne(t, {})).score)).toBe(15); // TEXT column, still incrementable
+    await db.close();
+  });
+  it('increment works on a column created as TEXT, also inside a transaction', async () => {
+    const db = open(), t = 'reg_pgtx_' + Date.now();
+    await db.insert(t, { n: null });
+    await db.transaction(async tx => { await tx.update(t, { n: 2 }, { n: { $ne: 'blocked' } }); await tx.increment(t, { n: 3 }, {}); });
+    expect(Number((await db.selectOne(t, {})).n)).toBe(5);
     await db.close();
   });
   it('a filter operand does not retype a null-only column', async () => {
