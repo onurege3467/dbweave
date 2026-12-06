@@ -9,6 +9,8 @@ import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 /**
  * ZPackDatabase: Low-level Binary Storage
  */
+interface ZPackSnapshot { fileSize: bigint; contentEnd: bigint; nextId: number; index: Map<number, bigint>; deleted: Set<number> }
+
 export class ZPackDatabase {
   public filePath: string;
   private fd: fs.promises.FileHandle | null = null;
@@ -168,6 +170,23 @@ export class ZPackDatabase {
   }
 
   keys(): number[] { return Array.from(this.index.keys()); }
+
+  /** A point to roll back to. Every write (footer included) appends at fileSize, so truncating undoes it. */
+  snapshot(): Promise<ZPackSnapshot> {
+    return this._enqueue(async () => ({
+      fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
+      index: new Map(this.index), deleted: new Set(this.deleted),
+    }));
+  }
+
+  restore(s: ZPackSnapshot): Promise<void> {
+    return this._enqueue(async () => {
+      this._ensureOpen();
+      await this.fd!.truncate(Number(s.fileSize));
+      this.fileSize = s.fileSize; this._contentEnd = s.contentEnd; this._nextId = s.nextId;
+      this.index = new Map(s.index); this.deleted = new Set(s.deleted);
+    });
+  }
 
   private _ensureOpen(): void {
     if (!this.fd) throw new Error("ZPackDatabase: önce 'open()' çağrılmalı.");
@@ -329,6 +348,19 @@ export class ZPackAdapter extends IDatabase {
       }
     }
     this.initPromise = this._init();
+  }
+
+  /** Truncates the file and restores the indexes on rollback. Other operations wait; use `tx` inside, never `db`. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    return this.exclusive('_executing', async () => {
+      await this.initPromise;
+      const file = await this.db.snapshot();
+      const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary });
+      return this.runTx(this.txView({ _executing: Promise.resolve() }), fn, async () => {}, async () => {
+        await this.db.restore(file);
+        Object.assign(this, state);
+      });
+    });
   }
 
   private async _init(): Promise<void> {

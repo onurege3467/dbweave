@@ -16,6 +16,8 @@ export class JsonDatabase extends IDatabase {
   private initPromise: Promise<void>;
   private maxIds = new Map<string, number>();
   private pretty: boolean;
+  /** Set while a transaction runs: uncommitted data is never saved. */
+  private txActive = false;
 
   constructor(config: JsonConfig) {
     super();
@@ -106,7 +108,7 @@ export class JsonDatabase extends IDatabase {
   }
 
   private async _saveNow(): Promise<void> {
-    if (!this.isDirty) return;
+    if (!this.isDirty || this.txActive) return;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
     try { await fs.writeFile(this.filePath, this._serialize()); this.isDirty = false; }
@@ -115,6 +117,28 @@ export class JsonDatabase extends IDatabase {
 
   private flushSync(): void {
     if (this.isDirty) { try { writeFileSync(this.filePath, this._serialize()); this.isDirty = false; } catch (error) { } }
+  }
+
+  /**
+   * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
+   * and nothing is saved to disk before it commits. Use `tx` inside, never `db`.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    return this.exclusive('initPromise', async open => {
+      const snap = structuredClone(this.db);
+      const ids = new Map(this.maxIds);
+      this.txActive = true;
+      try {
+        return await this.runTx(this.txView({ initPromise: open }), fn, async () => {}, async () => {
+          this.db = snap;
+          this.maxIds = ids;
+          this.isDirty = true;
+        });
+      } finally {
+        this.txActive = false;
+        if (this.isDirty) this._scheduleSave();
+      }
+    });
   }
 
   async ensureTable(table: string): Promise<void> {

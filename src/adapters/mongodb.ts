@@ -1,5 +1,5 @@
 import { IDatabase } from '../core/IDatabase';
-import { MongoClient, Db, ObjectId } from "mongodb";
+import { MongoClient, Db, ObjectId, ClientSession } from "mongodb";
 import { MongoDBConfig } from '../core/types';
 import { toMongo, sortKeys, SelectOptions } from '../core/query';
 
@@ -7,6 +7,8 @@ export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
   private db: Db | null = null;
   private _ready: Promise<void>;
+  /** The transaction's session inside `transaction()`, undefined outside. */
+  private _session: ClientSession | undefined = undefined;
 
   constructor(config: MongoDBConfig) {
     super();
@@ -33,7 +35,7 @@ export class MongoDBDatabase extends IDatabase {
   async insert(collection: string, data: any): Promise<string> {
     await this.runHooks('beforeInsert', collection, data);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).insertOne(data);
+      const res = await this.db!.collection(collection).insertOne(data, { session: this._session });
       const newId = res.insertedId.toString();
       const finalData = { _id: newId, ...data };
       await this.runHooks('afterInsert', collection, finalData);
@@ -45,7 +47,7 @@ export class MongoDBDatabase extends IDatabase {
     await this.runHooks('beforeUpdate', collection, { data, where });
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data });
+      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data }, { session: this._session });
       return res.modifiedCount;
     });
   }
@@ -54,7 +56,7 @@ export class MongoDBDatabase extends IDatabase {
     await this.runHooks('beforeDelete', collection, where);
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).deleteMany(formattedWhere);
+      const res = await this.db!.collection(collection).deleteMany(formattedWhere, { session: this._session });
       return res.deletedCount;
     });
   }
@@ -63,7 +65,7 @@ export class MongoDBDatabase extends IDatabase {
     const formattedWhere = this._formatQuery(where);
     const findOptions = this._findOptions(options);
     return this._execute(async () => {
-      const docs = await this.db!.collection(collection).find(formattedWhere, findOptions).toArray();
+      const docs = await this.db!.collection(collection).find(formattedWhere, { ...findOptions, session: this._session }).toArray();
       return docs.map(doc => this._serialize(doc)) as T[];
     });
   }
@@ -76,7 +78,7 @@ export class MongoDBDatabase extends IDatabase {
 
   async count(collection: string, where: any = {}): Promise<number> {
     const formattedWhere = this._formatQuery(where);
-    return this._execute(() => this.db!.collection(collection).countDocuments(formattedWhere));
+    return this._execute(() => this.db!.collection(collection).countDocuments(formattedWhere, { session: this._session }));
   }
 
   private _findOptions(options?: SelectOptions): Record<string, any> {
@@ -107,7 +109,7 @@ export class MongoDBDatabase extends IDatabase {
     if (!dataArray.length) return 0;
     await this.prepareBulk(collection, dataArray);
     const count = await this._execute(async () => {
-      const res = await this.db!.collection(collection).insertMany(dataArray);
+      const res = await this.db!.collection(collection).insertMany(dataArray, { session: this._session });
       return res.insertedCount;
     });
     await this.finishBulk(collection, dataArray);
@@ -117,7 +119,7 @@ export class MongoDBDatabase extends IDatabase {
   async increment(collection: string, incs: Record<string, number>, where: any = {}): Promise<number> {
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $inc: incs });
+      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $inc: incs }, { session: this._session });
       return res.modifiedCount;
     });
   }
@@ -126,6 +128,18 @@ export class MongoDBDatabase extends IDatabase {
     const incs: any = {};
     for (const k in decs) incs[k] = -decs[k];
     return this.increment(collection, incs, where);
+  }
+
+  /** A session transaction. MongoDB needs a replica set (or sharded cluster) for this. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    await this._ready;
+    const session = this.client.startSession();
+    try {
+      session.startTransaction();
+      return await this.runTx(this.txView({ _session: session }), fn, () => session.commitTransaction(), () => session.abortTransaction().catch(() => {}));
+    } finally {
+      await session.endSession();
+    }
   }
 
   async close(): Promise<void> {

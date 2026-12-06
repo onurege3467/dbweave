@@ -318,6 +318,66 @@ describe('Database Adapters Integration Tests', () => {
         hooks.afterInsert.splice(hooks.afterInsert.indexOf(after), 1);
       });
 
+      describe('Transactions', () => {
+        const txTable = testTable + '_tx';
+        const hookLog: string[] = [];
+        let hooked = false;
+
+        beforeEach(async () => {
+          if (!hooked) { db.on('afterInsert', (t, d) => { if (t === txTable) hookLog.push(d.name); }); hooked = true; }
+          await db.delete(txTable, {}).catch(() => {});
+          // the table exists before any transaction (MySQL commits implicitly on DDL)
+          await db.insert(txTable, { name: 'seed', n: 1 });
+          hookLog.length = 0;
+        });
+
+        if (name === 'Redis') {
+          it('rejects transactions explicitly', async () => {
+            await expect(db.transaction(async () => 1)).rejects.toThrow(/does not support transactions/);
+          });
+          return;
+        }
+
+        it('commits every write together and runs after* hooks only after commit', async () => {
+          const res = await db.transaction(async tx => {
+            await tx.insert(txTable, { name: 'a', n: 2 });
+            await tx.bulkInsert(txTable, [{ name: 'b', n: 3 }, { name: 'c', n: 4 }]);
+            await tx.increment(txTable, { n: 10 }, { name: 'seed' });
+            expect(await tx.count(txTable)).toBe(4); // reads inside see the transaction's own writes
+            expect(hookLog).toEqual([]);
+            return 'done';
+          });
+          expect(res).toBe('done');
+          expect(hookLog).toEqual(['a', 'b', 'c']);
+          expect(await db.count(txTable)).toBe(4);
+          expect(Number((await db.selectOne(txTable, { name: 'seed' })).n)).toBe(11);
+        });
+
+        it('rolls everything back when the callback throws', async () => {
+          await expect(db.transaction(async tx => {
+            await tx.insert(txTable, { name: 'a', n: 2 });
+            await tx.bulkInsert(txTable, [{ name: 'b', n: 3 }]);
+            await tx.update(txTable, { name: 'renamed' }, { name: 'seed' });
+            await tx.transaction(async inner => { await inner.increment(txTable, { n: 5 }, { name: 'renamed' }); }); // nested joins
+            throw new Error('boom');
+          })).rejects.toThrow('boom');
+          expect(hookLog).toEqual([]);
+          const rows = await db.select(txTable);
+          expect(rows.map((r: any) => [r.name, Number(r.n)])).toEqual([['seed', 1]]);
+          // the adapter keeps working normally afterwards
+          await db.insert(txTable, { name: 'after', n: 9 });
+          expect(await db.count(txTable)).toBe(2);
+        });
+
+        it('runs transactions one after another without mixing', async () => {
+          await Promise.all([1, 2, 3].map(i => db.transaction(async tx => {
+            const before = await tx.count(txTable);
+            await tx.insert(txTable, { name: 'p' + i, n: before });
+          })));
+          expect(await db.count(txTable)).toBe(4);
+        });
+      });
+
       describe('🔥 Advanced & Stress Tests', () => {
 
         it('should handle atomic concurrent increments (Race Condition Check)', async () => {

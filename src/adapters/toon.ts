@@ -15,6 +15,8 @@ export class ToonDatabase extends IDatabase {
   private saveDebounceTimeout: NodeJS.Timeout | null = null;
   private saveInterval: number;
   private initPromise: Promise<void>;
+  /** Set while a transaction runs: uncommitted data is never saved. */
+  private txActive = false;
 
   constructor(config: ToonConfig) {
     super();
@@ -95,7 +97,7 @@ export class ToonDatabase extends IDatabase {
   }
 
   private async _saveNow(): Promise<void> {
-    if (!this.isDirty) return;
+    if (!this.isDirty || this.txActive) return;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
     try {
@@ -113,6 +115,26 @@ export class ToonDatabase extends IDatabase {
         this.isDirty = false;
       } catch (error) { }
     }
+  }
+
+  /**
+   * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
+   * and nothing is saved to disk before it commits. Use `tx` inside, never `db`.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    return this.exclusive('initPromise', async open => {
+      const snap = structuredClone(this.db);
+      this.txActive = true;
+      try {
+        return await this.runTx(this.txView({ initPromise: open }), fn, async () => {}, async () => {
+          this.db = snap;
+          this.isDirty = true;
+        });
+      } finally {
+        this.txActive = false;
+        if (this.isDirty) this._scheduleSave();
+      }
+    });
   }
 
   async ensureTable(table: string): Promise<void> {

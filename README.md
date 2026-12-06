@@ -156,6 +156,28 @@ await users.increment({ age: 1 }, { name: 'Ann' });
 // users.select({ age: { $like: '3%' } });  ← type error: $like is for strings
 ```
 
+### Transactions
+
+```ts
+await db.transaction(async tx => {
+  await tx.decrement('accounts', { balance: 100 }, { _id: from });
+  await tx.increment('accounts', { balance: 100 }, { _id: to });
+  if ((await tx.selectOne('accounts', { _id: from })).balance < 0) throw new Error('insufficient funds'); // rolls back
+});
+```
+
+Everything done through `tx` commits together; if the callback throws, all of it rolls back and the error is rethrown. `after*` hooks fire only once the transaction commits. A nested `tx.transaction()` joins the open one.
+
+| Adapter | How |
+| --- | --- |
+| PostgreSQL, MySQL | one pooled connection between `BEGIN` and `COMMIT`. MySQL commits implicitly on DDL, so create tables before a transaction that would create them. |
+| SQLite | `BEGIN IMMEDIATE` on the single connection |
+| MongoDB | a session transaction; needs a replica set or sharded cluster |
+| JSON, TOON, ZPack | snapshot / restore of the data; nothing is written to disk before commit |
+| Redis | not supported (Redis cannot roll back); throws. Single operations are already atomic. |
+
+On SQLite, JSON, TOON and ZPack other operations wait until the transaction ends, so inside the callback use `tx`, never `db`: an operation on `db` there would wait for the transaction it is part of.
+
 ### Redis secondary indexes
 
 Without an index, a Redis query that is not on `_id` loads every row of the table. List the fields you filter on and `$eq`, `$in` and plain-value lookups read only the matching ids:

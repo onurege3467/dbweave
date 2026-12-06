@@ -23,10 +23,6 @@ jobs:
         env: { POSTGRES_USER: dbweave, POSTGRES_PASSWORD: dbweave, POSTGRES_DB: dbweave_test }
         ports: ["5433:5432"]
         options: --health-cmd "pg_isready -U dbweave" --health-interval 2s --health-retries 60
-      mongo:
-        image: mongo:7
-        ports: ["27018:27017"]
-        options: --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1})'" --health-interval 2s --health-retries 60
       redis:
         image: redis:7-alpine
         ports: ["6380:6379"]
@@ -37,6 +33,15 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      # Service containers take no command args, and transactions need a replica set
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d --name mongo -p 27018:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 60); do
+            docker exec mongo mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; db.hello().isWritablePrimary || quit(1)" && exit 0
+            sleep 2
+          done
+          exit 1
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test

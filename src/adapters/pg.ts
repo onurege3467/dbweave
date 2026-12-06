@@ -47,6 +47,18 @@ export class PostgreSQLDatabase extends IDatabase {
     return res.rows;
   }
 
+  /** Runs `fn` on one pooled client between BEGIN and COMMIT. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    const client = await (await this._connectionPromise).connect();
+    try {
+      await client.query('BEGIN');
+      const tx = this.txView({ _connectionPromise: Promise.resolve(client) });
+      return await this.runTx(tx, fn, () => client.query('COMMIT'), () => client.query('ROLLBACK').catch(() => {}));
+    } finally {
+      client.release();
+    }
+  }
+
   async ensureTable(table: string, data: any = {}): Promise<void> {
     const keys = Object.keys(data);
     let missing = this._schema.missing(table, keys);
@@ -162,10 +174,13 @@ export class PostgreSQLDatabase extends IDatabase {
         if (last && last.sig === sig) last.rows.push(r);
         else groups.push({ sig, keys, rows: [r] });
       }
-      const client = await (await this._connectionPromise).connect();
+      // Inside a transaction the connection is already a client: a savepoint keeps the batch atomic
+      const inTx = this._txHooks !== null;
+      const conn: any = await this._connectionPromise;
+      const client = inTx ? conn : await conn.connect();
       inserted.length = 0;
       try {
-        await client.query('BEGIN');
+        await client.query(inTx ? 'SAVEPOINT dbweave_bulk' : 'BEGIN');
         for (const { keys, rows: group } of groups) {
           const cols = keys.map(k => `"${k}"`).join(',');
           // pg allows 65535 params per statement; rows with no columns go one by one (DEFAULT VALUES)
@@ -182,12 +197,12 @@ export class PostgreSQLDatabase extends IDatabase {
             res.rows.forEach((r: any, j: number) => inserted.push({ ...rows[j], _id: r._id }));
           }
         }
-        await client.query('COMMIT');
+        await client.query(inTx ? 'RELEASE SAVEPOINT dbweave_bulk' : 'COMMIT');
       } catch (e) {
-        await client.query('ROLLBACK');
+        await client.query(inTx ? 'ROLLBACK TO SAVEPOINT dbweave_bulk' : 'ROLLBACK');
         throw e;
       } finally {
-        client.release();
+        if (!inTx) client.release();
       }
       return dataArray.length;
     });

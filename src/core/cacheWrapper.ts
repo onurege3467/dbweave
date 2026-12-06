@@ -139,6 +139,20 @@ export class CacheWrapper extends IDatabase {
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
 
+  /** Runs on the wrapped adapter (reads inside bypass the cache); tables written to are cleared after commit. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    const touched = new Set<string>();
+    const writes = new Set(['insert', 'update', 'set', 'delete', 'bulkInsert', 'increment', 'decrement']);
+    const res = await this.db.transaction(tx => fn(new Proxy(tx, {
+      get: (t, k, r) => {
+        const v = Reflect.get(t, k, r);
+        return typeof k === 'string' && writes.has(k) ? (table: string, ...a: any[]) => (touched.add(table), v.call(t, table, ...a)) : v;
+      },
+    })));
+    for (const t of touched) await this._clearCache(t);
+    return res;
+  }
+
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
     const key = this._generateKey(table, where) + (options ? ':' + JSON.stringify(options) : '');

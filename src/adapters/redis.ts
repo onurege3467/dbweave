@@ -259,6 +259,11 @@ export class RedisDatabase extends IDatabase {
     return this.increment(table, incs, where);
   }
 
+  /** Redis cannot roll back, so there are no multi-operation transactions; each single operation is atomic. */
+  async transaction<R>(_fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    throw new Error('Redis adapter does not support transactions: Redis has no rollback. Each single operation is already atomic.');
+  }
+
   /** Rebuilds a table's secondary indexes, e.g. after adding one to the config for existing rows. */
   async reindex(table: string): Promise<number> {
     return this._execute('reindex', table, async () => {

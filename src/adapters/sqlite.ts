@@ -56,6 +56,15 @@ export class SQLiteDatabase extends IDatabase {
     });
   }
 
+  /** One connection: other operations wait until the transaction ends. Use `tx` inside, never `db`. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    return this.exclusive('_ready', async open => {
+      await this.query('BEGIN IMMEDIATE');
+      const tx = this.txView({ _ready: open });
+      return this.runTx(tx, fn, () => this.query('COMMIT'), () => this.query('ROLLBACK').catch(() => {}));
+    });
+  }
+
   async ensureTable(table: string, data: any = {}): Promise<void> {
     const keys = Object.keys(data);
     let missing = this._schema.missing(table, keys);
@@ -152,7 +161,8 @@ export class SQLiteDatabase extends IDatabase {
     const { keys, sample } = await this.prepareBulk(table, dataArray);
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
-      await this.query('BEGIN TRANSACTION');
+      // A savepoint works both alone and inside a transaction
+      await this.query('SAVEPOINT dbweave_bulk');
       try {
         await new Promise<void>((resolve, reject) => {
           let firstError: any = null;
@@ -169,10 +179,11 @@ export class SQLiteDatabase extends IDatabase {
             stmt.finalize(e => { keep(e); firstError ? reject(firstError) : resolve(); });
           }
         });
-        await this.query('COMMIT');
+        await this.query('RELEASE dbweave_bulk');
         return dataArray.length;
       } catch (error) {
-        await this.query('ROLLBACK').catch(() => {});
+        await this.query('ROLLBACK TO dbweave_bulk').catch(() => {});
+        await this.query('RELEASE dbweave_bulk').catch(() => {});
         throw error;
       }
     });

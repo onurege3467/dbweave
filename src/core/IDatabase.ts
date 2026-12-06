@@ -31,10 +31,60 @@ export abstract class IDatabase {
     }
   }
 
+  /** Inside a transaction: after* hook calls held until commit (null outside one). */
+  protected _txHooks: Array<[HookType, string, any]> | null = null;
+
   protected async runHooks(hook: HookType, table: string, data: any): Promise<void> {
+    if (this._txHooks && hook.startsWith('after')) { this._txHooks.push([hook, table, data]); return; }
     for (const fn of this.hooks[hook]) {
       await fn(table, data);
     }
+  }
+
+  /**
+   * Runs `fn` atomically: everything done through `tx` commits together, or rolls back if `fn` throws.
+   * after* hooks run only once the transaction commits. Adapters without support throw.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    throw new Error(`${this.constructor.name} does not support transactions`);
+  }
+
+  /**
+   * The adapter as seen by one transaction: `overrides` replace fields for reads (its connection, its gate),
+   * every other field read or written is the adapter's own. A nested transaction joins this one.
+   */
+  protected txView(overrides: Record<string, any> = {}): this {
+    const o: Record<PropertyKey, any> = { ...overrides, _txHooks: [] };
+    const tx: this = new Proxy(this, {
+      get: (t, k, r) => (k in o ? o[k] : Reflect.get(t, k, r)),
+      set: (t, k, v) => (k in o ? ((o[k] = v), true) : Reflect.set(t, k, v)),
+    });
+    o.transaction = (fn: (tx: IDatabase) => Promise<any>) => fn(tx);
+    return tx;
+  }
+
+  /** Runs `fn` on `tx`, then commits (and fires the held hooks) or rolls back and rethrows. */
+  protected async runTx<R>(tx: this, fn: (tx: IDatabase) => Promise<R>, commit: () => Promise<unknown>, rollback: () => Promise<unknown>): Promise<R> {
+    let res: R;
+    try { res = await fn(tx); } catch (e) { await rollback(); throw e; }
+    await commit();
+    for (const [h, t, d] of (tx as any)._txHooks as Array<[HookType, string, any]>) await this.runHooks(h, t, d);
+    return res;
+  }
+
+  /**
+   * For adapters on one connection or in memory: `field` is the promise every operation awaits.
+   * It stays pending until `body` settles, so operations outside the transaction (and other
+   * transactions) wait instead of mixing in. `body` gets the field's earlier value to use inside.
+   */
+  protected async exclusive<R>(field: string, body: (open: Promise<any>) => Promise<R>): Promise<R> {
+    const self = this as any, prev: Promise<any> = Promise.resolve(self[field]);
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    const next = prev.then(() => gate);
+    next.catch(() => {}); // a failed connection is reported by the operations themselves
+    self[field] = next;
+    try { await prev; return await body(prev); } finally { release(); }
   }
 
   /**

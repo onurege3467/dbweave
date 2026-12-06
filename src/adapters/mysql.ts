@@ -83,6 +83,21 @@ export class MySQLDatabase extends IDatabase {
     }
   }
 
+  /**
+   * Runs `fn` on one pooled connection inside a transaction.
+   * MySQL commits implicitly on DDL, so tables and columns a transaction would create are best created before it.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    const conn = await (await this._connectionPromise).getConnection();
+    try {
+      await conn.beginTransaction();
+      const tx = this.txView({ _connectionPromise: Promise.resolve(conn) });
+      return await this.runTx(tx, fn, () => conn.commit(), () => conn.rollback().catch(() => {}));
+    } finally {
+      conn.release();
+    }
+  }
+
   async ensureTable(table: string, data: any = {}): Promise<void> {
     const keys = Object.keys(data);
     let missing = this._schema.missing(table, keys);
