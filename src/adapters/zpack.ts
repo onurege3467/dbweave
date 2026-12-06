@@ -4,7 +4,7 @@ const fsp = fs.promises;
 import path from 'path';
 import zlib from 'zlib';
 import { ZPackConfig } from '../core/types';
-import { matcher, plainEq } from '../core/query';
+import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
 /**
  * ZPackDatabase: Low-level Binary Storage
@@ -430,12 +430,12 @@ export class ZPackAdapter extends IDatabase {
 
   // --- PUBLIC METHODS (With Queue) ---
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
-    return this._execute(() => this._rawSelect<T>(table, where));
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
+    return this._execute(async () => applyOptions(await this._rawSelect<T>(table, where), options));
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
 

@@ -2,6 +2,7 @@ import { IDatabase, HookType, HookFunction } from './IDatabase';
 import { LRUCache } from 'lru-cache';
 import type { RedisClientType } from 'redis';
 import { telemetry } from './telemetry';
+import type { SelectOptions } from './query';
 
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
@@ -138,33 +139,37 @@ export class CacheWrapper extends IDatabase {
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, where);
+    const key = this._generateKey(table, where) + (options ? ':' + JSON.stringify(options) : '');
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
     const start = Date.now();
-    data = await this.db.select(table, where);
+    data = await this.db.select(table, where, options);
     (this.db as any).recordMetric?.('select', table, Date.now() - start);
 
     if (data !== null && data !== undefined) await this._setCacheValue(cache, key, data, table);
     return data;
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table + '_one', where);
+    const key = this._generateKey(table + '_one', where) + (options ? ':' + JSON.stringify(options) : '');
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
     const start = Date.now();
-    data = await this.db.selectOne(table, where);
+    data = await this.db.selectOne(table, where, options);
     (this.db as any).recordMetric?.('selectOne', table, Date.now() - start);
 
     if (data !== null && data !== undefined) await this._setCacheValue(cache, key, data, table);
     return data;
   }
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this.db.count(table, where);
+  }
+
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
     const start = Date.now();

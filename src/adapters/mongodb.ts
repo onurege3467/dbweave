@@ -1,7 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { MongoClient, Db, ObjectId } from "mongodb";
 import { MongoDBConfig } from '../core/types';
-import { toMongo } from '../core/query';
+import { toMongo, sortKeys, SelectOptions } from '../core/query';
 
 export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
@@ -59,21 +59,44 @@ export class MongoDBDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(collection: string, where: any = {}): Promise<T[]> {
+  async select<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T[]> {
     const formattedWhere = this._formatQuery(where);
+    const findOptions = this._findOptions(options);
     return this._execute(async () => {
-      const docs = await this.db!.collection(collection).find(formattedWhere).toArray();
+      const docs = await this.db!.collection(collection).find(formattedWhere, findOptions).toArray();
       return docs.map(doc => this._serialize(doc)) as T[];
     });
   }
 
-  async selectOne<T = any>(collection: string, where: any = {}): Promise<T | null> {
-    const formattedWhere = this._formatQuery(where);
-    return this._execute(async () => {
-      const doc = await this.db!.collection(collection).findOne(formattedWhere);
-      return doc ? this._serialize(doc) as T : null;
-    });
+
+  async selectOne<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T | null> {
+    const [doc] = await this.select<T>(collection, where, { ...options, limit: 1 });
+    return doc ?? null;
   }
+
+  async count(collection: string, where: any = {}): Promise<number> {
+    const formattedWhere = this._formatQuery(where);
+    return this._execute(() => this.db!.collection(collection).countDocuments(formattedWhere));
+  }
+
+  private _findOptions(options?: SelectOptions): Record<string, any> {
+    if (!options) return {};
+    const out: Record<string, any> = {};
+    const keys = sortKeys(options);
+    if (keys.length) out.sort = Object.fromEntries(keys.map(([f, d]) => [f, d === 'asc' ? 1 : -1]));
+    for (const k of ['limit', 'offset'] as const) {
+      const v = options[k];
+      if (v !== undefined && (!Number.isInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
+    }
+    if (options.limit !== undefined) out.limit = options.limit;
+    if (options.offset) out.skip = options.offset;
+    if (options.fields) {
+      out.projection = Object.fromEntries(options.fields.map(f => [f, 1]));
+      if (!options.fields.includes('_id')) out.projection._id = 0;
+    }
+    return out;
+  }
+
 
   async set(collection: string, data: any, where: any): Promise<any> {
     const ex = await this.selectOne(collection, where);
@@ -116,8 +139,8 @@ export class MongoDBDatabase extends IDatabase {
 
   private _serialize(doc: any): any {
     if (!doc) return doc;
+    if (doc._id === undefined) return doc; // projected without _id
     const { _id, ...rest } = doc;
-    // _id'yi string olarak döndür, dbweave standardı
     return { _id: _id.toString(), ...rest };
   }
 }

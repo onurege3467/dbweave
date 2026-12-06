@@ -1,7 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { createClient, RedisClientType } from 'redis';
 import { RedisConfig } from '../core/types';
-import { matcher, plainEq } from '../core/query';
+import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
 export class RedisDatabase extends IDatabase {
   private config: RedisConfig;
@@ -91,12 +91,12 @@ export class RedisDatabase extends IDatabase {
     return d;
   }
 
-  async select<T = any>(table: string, where: Record<string, any> = {}): Promise<T[]> {
-    return this._execute('select', table, () => this._find(table, where || {}));
+  async select<T = any>(table: string, where: Record<string, any> | null = {}, options?: SelectOptions): Promise<T[]> {
+    return this._execute('select', table, async () => applyOptions(await this._find(table, where || {}), options));
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> = {}): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = {}, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
 

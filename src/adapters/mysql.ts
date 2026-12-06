@@ -2,7 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import mysql, { Pool } from "mysql2/promise";
 import { MySQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
-import { toSql, SqlDialect, sampleOf } from '../core/query';
+import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
 /** Quotes a MySQL identifier. */
 const qi = (id: string | undefined) => '`' + String(id).replace(/`/g, '``') + '`';
@@ -142,11 +142,11 @@ export class MySQLDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, sampleOf(where));
+      await this.ensureTable(table, { ...optionFields(options), ...sampleOf(where) });
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
+      const rows = await this.query(`SELECT ${sqlColumns(options, this._dialect)} FROM ${qi(table)} ${whereClause}${sqlTail(options, this._dialect)}`, values);
       return rows.map((row: any) => {
         const nr: any = {};
         for (const k in row) { try { nr[k] = JSON.parse(row[k]); } catch { nr[k] = row[k]; } }
@@ -155,10 +155,19 @@ export class MySQLDatabase extends IDatabase {
     });
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this._execute('count', table, async () => {
+      await this.ensureTable(table, sampleOf(where));
+      const { whereClause, values } = this._buildWhereClause(where);
+      const rows = await this.query(`SELECT COUNT(*) AS n FROM ${qi(table)} ${whereClause}`, values);
+      return Number(rows[0].n);
+    });
+  }
+
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
     const existing = await this.selectOne(table, where);

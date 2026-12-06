@@ -1,4 +1,4 @@
-import { normalize, matcher, toSql, toMongo, fieldsOf, sampleOf, likeToRegExp } from '../src/core/query';
+import { normalize, matcher, toSql, toMongo, fieldsOf, sampleOf, likeToRegExp, applyOptions, sqlTail, sqlColumns } from '../src/core/query';
 
 const dialect = { id: (k: string) => `"${k}"`, param: () => '?', value: (v: any) => v, num: (c: string) => `CAST(${c} AS REAL)` };
 
@@ -65,5 +65,21 @@ describe('query core', () => {
     const w = { age: { $gt: 5 }, $or: [{ role: { $in: ['a'] } }, { tag: { $exists: true } }] };
     expect(fieldsOf(w).sort()).toEqual(['age', 'role', 'tag']);
     expect(sampleOf(w)).toEqual({ age: 5, role: 'a', tag: null });
+  });
+
+  it('sorts numerically with nulls last, pages and projects', () => {
+    const rows = [{ n: '10', s: 'b' }, { n: 9, s: 'a' }, { n: null, s: 'z' }, { n: 100, s: 'c' }];
+    expect(applyOptions(rows, { orderBy: { n: 'asc' } }).map(r => r.n)).toEqual([9, '10', 100, null]);
+    expect(applyOptions(rows, { orderBy: { n: 'desc' } }).map(r => r.n)).toEqual([100, '10', 9, null]);
+    expect(applyOptions(rows, { orderBy: 's', offset: 1, limit: 2, fields: ['s'] })).toEqual([{ s: 'b' }, { s: 'c' }]);
+    expect(() => applyOptions(rows, { limit: -1 })).toThrow(/limit/);
+    expect(() => applyOptions(rows, { orderBy: { n: 'up' as any } })).toThrow(/asc/);
+  });
+
+  it('builds ORDER BY / LIMIT / OFFSET', () => {
+    expect(sqlColumns({ fields: ['a', 'b'] }, dialect)).toBe('"a", "b"');
+    expect(sqlTail({ orderBy: { a: 'desc' }, limit: 5, offset: 10 }, dialect)).toBe(
+      ' ORDER BY CASE WHEN "a" IS NULL THEN 1 ELSE 0 END, CAST("a" AS REAL) DESC, "a" DESC LIMIT 5 OFFSET 10');
+    expect(sqlTail({ offset: 2 }, { ...dialect, noLimit: '-1' })).toBe(' LIMIT -1 OFFSET 2');
   });
 });

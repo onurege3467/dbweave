@@ -4,7 +4,7 @@ import { writeFileSync, existsSync } from 'fs';
 import path from 'path';
 import { stringify, parse } from '../core/toonFormat';
 import { ToonConfig } from '../core/types';
-import { matcher } from '../core/query';
+import { matcher, applyOptions, SelectOptions } from '../core/query';
 
 export class ToonDatabase extends IDatabase {
   private filePath: string;
@@ -176,17 +176,17 @@ export class ToonDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
       await this.initPromise;
       const tableData = this._getTable(table);
-      const results = tableData.filter(matcher(where));
+      const results = applyOptions(tableData.filter(matcher(where)), options);
       return JSON.parse(JSON.stringify(results)) as T[];
     });
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
 

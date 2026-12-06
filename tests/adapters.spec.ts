@@ -279,6 +279,29 @@ describe('Database Adapters Integration Tests', () => {
         expect(await names({})).toEqual(['Alice', 'Carol']);
       });
 
+      it('should sort, page, project, count and check existence', async () => {
+        await db.bulkInsert(testTable, [
+          { kind: 'pg', name: 'c', score: 10 },
+          { kind: 'pg', name: 'a', score: 9 },
+          { kind: 'pg', name: 'd', score: 100 },
+          { kind: 'pg', name: 'b', score: 9 },
+        ]);
+        const w = { kind: 'pg' };
+        const names = (rows: any[]) => rows.map(r => r.name);
+        // numeric order even where columns are TEXT (10 after 9, 100 last)
+        expect(names(await db.select(testTable, w, { orderBy: { score: 'asc', name: 'asc' } }))).toEqual(['a', 'b', 'c', 'd']);
+        expect(names(await db.select(testTable, w, { orderBy: { score: 'desc', name: 'desc' } }))).toEqual(['d', 'c', 'b', 'a']);
+        expect(names(await db.select(testTable, w, { orderBy: 'name', limit: 2, offset: 1 }))).toEqual(['b', 'c']);
+        expect(names(await db.select(testTable, w, { orderBy: 'name', offset: 3 }))).toEqual(['d']);
+        const [projected] = await db.select(testTable, w, { orderBy: 'name', limit: 1, fields: ['name'] });
+        expect(projected).toEqual({ name: 'a' });
+        expect((await db.selectOne(testTable, w, { orderBy: { score: 'desc' } })).name).toBe('d');
+        expect(await db.count(testTable, w)).toBe(4);
+        expect(await db.count(testTable, { kind: 'pg', score: { $gt: 9 } })).toBe(2);
+        expect(await db.exists(testTable, { kind: 'pg', name: 'b' })).toBe(true);
+        expect(await db.exists(testTable, { kind: 'pg', name: 'zzz' })).toBe(false);
+      });
+
       it('should run insert hooks for bulk rows', async () => {
         const seen: any[] = [];
         const before = (_t: string, row: any) => { if (row.kind === 'hooked') row.stamped = 'yes'; };

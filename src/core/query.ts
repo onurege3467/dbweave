@@ -160,6 +160,8 @@ export interface SqlDialect {
   num?(col: string): string;
   /** Case-insensitive LIKE operator. Default: LIKE. */
   like?: string;
+  /** Value for "no limit" when only OFFSET is given (Postgres: ALL, SQLite: -1). */
+  noLimit?: string;
 }
 
 const SQL_CMP: Record<string, string> = { $gt: '>', $gte: '>=', $lt: '<', $lte: '<=' };
@@ -218,4 +220,101 @@ export function toMongo(where: Where, id: (v: any) => any = v => v): Record<stri
     return cond(n);
   };
   return build(node);
+}
+
+// ---------------- select options ----------------
+
+export type SortDirection = 'asc' | 'desc';
+
+export interface SelectOptions {
+  /** `{ age: 'desc', name: 'asc' }`, or a single field name (ascending). */
+  orderBy?: Record<string, SortDirection> | string;
+  limit?: number;
+  offset?: number;
+  /** Return only these fields. */
+  fields?: string[];
+}
+
+const nonNegInt = (v: any, name: string) => {
+  if (v === undefined) return undefined;
+  if (!Number.isInteger(v) || v < 0) throw new Error(`${name} must be a non-negative integer`);
+  return v as number;
+};
+
+/** Validated sort keys in order. */
+export function sortKeys(opts?: SelectOptions): [string, SortDirection][] {
+  const o = opts?.orderBy;
+  if (!o) return [];
+  const entries: [string, any][] = typeof o === 'string' ? [[o, 'asc']] : Object.entries(o);
+  return entries.map(([f, dir]) => {
+    const d = String(dir).toLowerCase();
+    if (d !== 'asc' && d !== 'desc') throw new Error(`orderBy "${f}" must be "asc" or "desc"`);
+    return [f, d];
+  });
+}
+
+/** Numeric when both sides look numeric, text otherwise; null/missing sort last. */
+function sortCmp(a: any, b: any): number {
+  if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
+  const x = typeof a === 'number' ? a : Number(a), y = typeof b === 'number' ? b : Number(b);
+  if (!Number.isNaN(x) && !Number.isNaN(y) && String(a).trim() !== '' && String(b).trim() !== '') return x - y;
+  const s = String(a), t = String(b);
+  return s < t ? -1 : s > t ? 1 : 0;
+}
+
+/** Sort, page and project rows in memory (for adapters without a query engine). */
+export function applyOptions<T = any>(rows: T[], opts?: SelectOptions): T[] {
+  if (!opts) return rows;
+  const keys = sortKeys(opts);
+  const offset = nonNegInt(opts.offset, 'offset') ?? 0;
+  const limit = nonNegInt(opts.limit, 'limit');
+  let out = rows;
+  if (keys.length) {
+    out = [...out].sort((r1: any, r2: any) => {
+      for (const [f, d] of keys) {
+        const c = sortCmp(r1[f], r2[f]);
+        if (c) return d === 'asc' ? c : (r1[f] == null || r2[f] == null ? c : -c); // nulls stay last
+      }
+      return 0;
+    });
+  }
+  if (offset || limit !== undefined) out = out.slice(offset, limit === undefined ? undefined : offset + limit);
+  if (opts.fields) {
+    const fields = opts.fields;
+    out = out.map((r: any) => { const p: any = {}; for (const f of fields) if (f in r) p[f] = r[f]; return p; });
+  }
+  return out;
+}
+
+/** Column list for SELECT. */
+export function sqlColumns(opts: SelectOptions | undefined, d: SqlDialect): string {
+  return opts?.fields?.length ? opts.fields.map(f => d.id(f)).join(', ') : '*';
+}
+
+/** ORDER BY / LIMIT / OFFSET tail. Text columns sort numerically first (via d.num), then as text. */
+export function sqlTail(opts: SelectOptions | undefined, d: SqlDialect): string {
+  if (!opts) return '';
+  let sql = '';
+  const keys = sortKeys(opts);
+  if (keys.length) {
+    sql += ' ORDER BY ' + keys.map(([f, dir]) => {
+      const col = d.id(f), up = dir.toUpperCase();
+      // NULLs last in both directions, matching the in-memory order
+      const nulls = `CASE WHEN ${col} IS NULL THEN 1 ELSE 0 END, `;
+      return nulls + (d.num ? `${d.num(col)} ${up}, ${col} ${up}` : `${col} ${up}`);
+    }).join(', ');
+  }
+  const limit = nonNegInt(opts.limit, 'limit'), offset = nonNegInt(opts.offset, 'offset');
+  // Validated integers are inlined: some drivers reject bound LIMIT/OFFSET in prepared statements
+  if (limit !== undefined) sql += ` LIMIT ${limit}`;
+  if (offset) sql += limit === undefined ? ` LIMIT ${d.noLimit ?? '18446744073709551615'} OFFSET ${offset}` : ` OFFSET ${offset}`;
+  return sql;
+}
+
+/** Fields referenced by options, as null samples for schema preparation. */
+export function optionFields(opts?: SelectOptions): Record<string, null> {
+  const out: Record<string, null> = {};
+  for (const [f] of sortKeys(opts)) out[f] = null;
+  for (const f of opts?.fields ?? []) out[f] = null;
+  return out;
 }

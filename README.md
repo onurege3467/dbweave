@@ -39,8 +39,10 @@ Every adapter implements the same methods:
 
 | Method | Returns |
 |--------|---------|
-| `select(table, where?)` | `T[]` |
-| `selectOne(table, where?)` | `T \| null` |
+| `select(table, where?, options?)` | `T[]` |
+| `selectOne(table, where?, options?)` | `T \| null` |
+| `count(table, where?)` | `number` |
+| `exists(table, where?)` | `boolean` |
 | `insert(table, data)` | inserted id |
 | `bulkInsert(table, rows)` | count |
 | `update(table, data, where)` | affected count |
@@ -73,6 +75,17 @@ await db.update('users', { tier: 'gold' }, { coins: { $gt: 1000 } });
 | `$like` | SQL-style pattern, case-insensitive |
 | `$exists` | `true`: not null/missing, `false`: null or missing |
 | `$or` `$and` | top-level arrays of conditions, nestable |
+
+### Sorting, paging, counting
+
+```ts
+await db.select('users', { role: 'admin' }, { orderBy: { score: 'desc', name: 'asc' }, limit: 20, offset: 40, fields: ['_id', 'name'] });
+await db.selectOne('users', {}, { orderBy: { createdAt: 'desc' } }); // newest
+await db.count('users', { age: { $gte: 18 } });  // number
+await db.exists('users', { email: 'a@b.c' });     // boolean
+```
+
+Numbers sort numerically and `null`/missing values come last (on MongoDB, nulls follow its own ordering).
 
 ### Config per adapter
 

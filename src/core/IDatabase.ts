@@ -1,4 +1,5 @@
 import { telemetry } from './telemetry';
+import type { SelectOptions } from './query';
 
 /** A row's own value for `key`; missing, inherited or undefined values become null. */
 export const ownValue = (row: Record<string, any>, key: string): any =>
@@ -74,12 +75,22 @@ export abstract class IDatabase {
   /**
    * Selects multiple records based on the specified conditions.
    */
-  abstract select<T = any>(table: string, where?: Record<string, any> | null): Promise<T[]>;
+  abstract select<T = any>(table: string, where?: Record<string, any> | null, options?: SelectOptions): Promise<T[]>;
 
   /**
    * Selects a single record based on the specified conditions.
    */
-  abstract selectOne<T = any>(table: string, where?: Record<string, any> | null): Promise<T | null>;
+  abstract selectOne<T = any>(table: string, where?: Record<string, any> | null, options?: SelectOptions): Promise<T | null>;
+
+  /** Number of matching records. Adapters with a query engine override this. */
+  async count(table: string, where?: Record<string, any> | null): Promise<number> {
+    return (await this.select(table, where)).length;
+  }
+
+  /** Whether at least one record matches. */
+  async exists(table: string, where?: Record<string, any> | null): Promise<boolean> {
+    return (await this.selectOne(table, where)) !== null;
+  }
 
   /**
    * Inserts a new record.

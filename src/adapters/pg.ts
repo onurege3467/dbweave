@@ -2,7 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import { Pool } from 'pg';
 import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
-import { toSql, SqlDialect, sampleOf } from '../core/query';
+import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
@@ -107,11 +107,11 @@ export class PostgreSQLDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: any = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, sampleOf(where));
+      await this.ensureTable(table, { ...optionFields(options), ...sampleOf(where) });
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT * FROM "${table}" ${whereClause}`, values);
+      const rows = await this.query(`SELECT ${sqlColumns(options, this._dialect)} FROM "${table}" ${whereClause}${sqlTail(options, this._dialect)}`, values);
       return rows.map((r: any) => {
         const nr: any = {};
         for (const k in r) {
@@ -126,10 +126,19 @@ export class PostgreSQLDatabase extends IDatabase {
     });
   }
 
-  async selectOne<T = any>(table: string, where: any = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this._execute('count', table, async () => {
+      await this.ensureTable(table, sampleOf(where));
+      const { whereClause, values } = this._buildWhereClause(where);
+      const rows = await this.query(`SELECT COUNT(*) AS n FROM "${table}" ${whereClause}`, values);
+      return Number(rows[0].n);
+    });
+  }
+
 
   async set(table: string, data: any, where: any): Promise<any> {
     const ex = await this.selectOne(table, where);
@@ -221,7 +230,7 @@ export class PostgreSQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v), like: 'ILIKE' };
+  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v), like: 'ILIKE', noLimit: 'ALL' };
 
   private _buildWhereClause(where: Record<string, any> | null, offset: number = 0): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect, offset);

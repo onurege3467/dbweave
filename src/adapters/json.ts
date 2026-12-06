@@ -3,7 +3,7 @@ import fs from 'fs/promises';
 import { writeFileSync } from 'fs';
 import path from 'path';
 import { JsonConfig } from '../core/types';
-import { matcher } from '../core/query';
+import { matcher, applyOptions, SelectOptions } from '../core/query';
 
 export class JsonDatabase extends IDatabase {
   private filePath: string;
@@ -166,23 +166,30 @@ export class JsonDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
       await this.initPromise;
-      const rows = this.db[table] || [];
-      const results = rows.filter(matcher(where));
-      return structuredClone(results) as T[];
+      const rows = (this.db[table] || []).filter(matcher(where));
+      return structuredClone(applyOptions(rows, options)) as T[];
     });
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
+
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     return this._execute('selectOne', table, async () => {
       await this.initPromise;
       const rows = this.db[table] || [];
-      const row = rows.find(matcher(where));
+      const m = matcher(where);
+      const row = options ? applyOptions(rows.filter(m), { ...options, limit: 1 })[0] : rows.find(m);
       return row ? structuredClone(row) as T : null;
     });
   }
+
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    await this.initPromise;
+    return (this.db[table] || []).filter(matcher(where)).length;
+  }
+
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
     const ex = await this.selectOne(table, where);

@@ -55,6 +55,7 @@ export { IDatabase, MigrationManager, DataSeeder, CacheWrapper };
 export { ZPackDatabase } from './adapters/zpack';
 export { stringify as toonStringify, parse as toonParse } from './core/toonFormat';
 export * from './core/types';
+export type { Where, SelectOptions, SortDirection, Operator } from './core/query';
 export type { HookType, HookFunction } from './core/IDatabase';
 export type { SeederField, SeederSchema } from './core/seeder';
 export default createDatabase;
