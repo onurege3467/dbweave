@@ -155,11 +155,12 @@ export class CacheWrapper extends IDatabase {
         return typeof k === 'string' && writes.has(k) ? (table: string, ...a: any[]) => (touched.add(table), v.call(t, table, ...a)) : v;
       },
     });
+    const clear = async () => { for (const t of touched) await this._clearCache(t); };
     try {
-      return await this.db.transaction(tx => fn(track(tx)));
+      // cleared once committed, before the adapter runs the held after* hooks
+      return await this.db.transaction(tx => { (tx as any)._onCommit?.push(clear); return fn(track(tx)); });
     } finally {
-      // also after a rollback or a failing after* hook (the writes may already be committed)
-      for (const t of touched) await this._clearCache(t);
+      await clear(); // also after a rollback or a failing after* hook (the writes may already be committed)
     }
   }
 

@@ -390,6 +390,7 @@ describe('Review round 7', () => {
     expect(await c.get(id)).toMatchObject({ v: 'second' });
     expect(c.keys()).toHaveLength(2);
     await c.close();
+    await b.close(); // the "crashed" handle, closed only after the check
   });
 
   it('ZPack: the text "null" does not find null values through an index', async () => {
@@ -417,4 +418,50 @@ describe('Review round 7', () => {
     expect((await db.select('t', { name: 'a' }))[0].seen).toBe(1);
     await db.close();
   }, 10000);
+});
+
+describe('Review round 8', () => {
+  it('JSON: close() waits for a save already in flight', async () => {
+    const file = path.join(tmp, 'inflight.json');
+    const db = createDatabase({ adapter: 'json', config: { path: file, saveInterval: 1 } } as any);
+    await db.insert('t', { v: 1 });
+    await new Promise(r => setTimeout(r, 5)); // the debounced save has started
+    await db.close();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).t).toHaveLength(1);
+  });
+
+  it('JSON: an unserializable row is reported, not thrown from the save timer', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'bigint.json'), saveInterval: 1 } } as any);
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await db.insert('t', { n: 1n });
+    await expect(db.close()).resolves.toBeUndefined(); // the save fails inside its handler
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it('SQLite: a raw query waits for another caller\'s transaction', async () => {
+    const db: any = createDatabase({ adapter: 'sqlite', config: { path: path.join(tmp, 'rawgate.sqlite') } } as any);
+    await db.insert('t', { name: 'seed' });
+    let release!: () => void;
+    const held = new Promise<void>(r => (release = r));
+    const tx = db.transaction(async (t: any) => { await t.insert('t', { name: 'tx' }); await held; throw new Error('undo'); });
+    await new Promise(r => setTimeout(r, 20));
+    const raw = db.query("INSERT INTO `t` (name) VALUES ('raw')");
+    release();
+    await expect(tx).rejects.toThrow('undo');
+    await raw;
+    expect((await db.select('t', {}, { orderBy: 'name' })).map((r: any) => r.name)).toEqual(['raw', 'seed']);
+    await db.close();
+  });
+
+  it('CacheWrapper: after* hooks of a transaction see fresh data', async () => {
+    const db: any = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c8.json') }, cache: { type: 'memory' } } as any);
+    await db.insert('u', { n: 'a' });
+    expect(await db.select('u')).toHaveLength(1); // cached
+    let seen = -1;
+    db.on('afterInsert', async (t: string) => { if (t === 'u') seen = (await db.select('u')).length; });
+    await db.transaction(async (tx: any) => { await tx.insert('u', { n: 'b' }); });
+    expect(seen).toBe(2);
+    await db.close();
+  });
 });

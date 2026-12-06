@@ -111,22 +111,35 @@ export class JsonDatabase extends IDatabase {
     this.saveDebounceTimeout = setTimeout(() => this._saveNow(), this.saveInterval);
   }
 
-  private async _saveNow(): Promise<void> {
-    if (!this.isDirty || this.txActive) return;
+  /** Data handed to a write that has not finished yet (flushed synchronously on exit). */
+  private _pending: string | null = null;
+  /** Writes run one after another, so an older snapshot never lands after a newer one. */
+  private _saving: Promise<void> = Promise.resolve();
+
+  private _saveNow(): Promise<void> {
+    if (!this.isDirty || this.txActive) return this._saving;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
+    let data: string;
+    try { data = this._serialize(); } catch (error) { console.error("JsonDB save error:", error); return this._saving; }
     // later writes mark it dirty again, so a change made while writing is never lost
-    const data = this._serialize();
     this.isDirty = false;
-    try { await fs.writeFile(this.filePath, data); }
-    catch (error) { this.isDirty = true; console.error("JsonDB save error:", error); }
+    this._pending = data;
+    this._saving = this._saving
+      .then(() => fs.writeFile(this.filePath, data))
+      .catch(error => { this.isDirty = true; console.error("JsonDB save error:", error); })
+      .finally(() => { if (this._pending === data) this._pending = null; });
+    return this._saving;
   }
 
   private flushSync(): void {
     // During a transaction only the committed snapshot may reach disk
-    const live = !this.txSnap && this.isDirty;
-    const data = this.txSnap ?? (live ? this.db : null);
-    if (data) { try { writeFileSync(this.filePath, this._serialize(data)); if (live) this.isDirty = false; } catch (error) { } }
+    const live = !this.txSnap && (this.isDirty || this._pending !== null);
+    try {
+      const data = this.txSnap ? this._serialize(this.txSnap) : live ? (this.isDirty ? this._serialize() : this._pending) : null;
+      if (data !== null) writeFileSync(this.filePath, data);
+      if (live) { this.isDirty = false; this._pending = null; }
+    } catch (error) { }
   }
 
   /**

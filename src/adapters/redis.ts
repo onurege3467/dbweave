@@ -99,8 +99,13 @@ export class RedisDatabase extends IDatabase {
    */
   private _ixVal(v: any): string | null {
     if (v instanceof Date) return v.toISOString();
-    // objects and arrays as readers get them back (Dates inside become ISO text)
+    // a stored value as readers get it back (Dates inside arrays become ISO text, NaN null)
     if (v !== null && typeof v === 'object') v = JSON.parse(JSON.stringify(v));
+    return v == null ? null : String(v);
+  }
+  /** Index key for a query operand: the form the matcher's loose equality compares. */
+  private _ixKey(v: any): string | null {
+    if (v instanceof Date) return v.toISOString();
     return v == null ? null : String(v);
   }
   /** Indexed fields of a table (own config entries only: a table named `constructor` has none). */
@@ -126,7 +131,7 @@ export class RedisDatabase extends IDatabase {
         else if (Array.isArray(c.$in)) vals = c.$in;
         else continue;
       } else vals = [c];
-      const keys = vals.map(v => this._ixVal(v));
+      const keys = vals.map(v => this._ixKey(v));
       if (keys.some(k => k === null)) continue; // null/missing rows are not indexed
       if (!keys.length) return [];
       const full = keys.map(k => this._ixPrefix(table, f) + k);
@@ -278,26 +283,33 @@ export class RedisDatabase extends IDatabase {
         const f = this._idField(r);
         if ('_id' in incs || f in incs) throw new Error(`Cannot increment "${'_id' in incs ? '_id' : f}": it is the row's storage id in "${table}"`);
       }
-      await Promise.all(rows.map(r => this._incrRow(table, this._rowId(r), incs)));
-      return rows.length;
+      const done = await Promise.all(rows.map(r => this._incrRow(table, this._rowId(r), incs)));
+      return done.filter(Boolean).length; // rows deleted meanwhile are not counted
     });
   }
 
-  private async _incrRow(table: string, id: string, incs: Record<string, number>): Promise<void> {
+  /** False when the row no longer exists. */
+  private async _incrRow(table: string, id: string, incs: Record<string, number>): Promise<boolean> {
     const key = this._getKey(table, id);
     for (;;) {
       try {
         return await this.client!.executeIsolated(async iso => {
           await iso.watch(key);
           const raw = await iso.get(key);
-          if (!raw) { await iso.unwatch(); return; }
-          const row = JSON.parse(raw), next = { ...row };
-          for (const f of Object.keys(incs)) next[f] = (Number(row[f]) || 0) + incs[f];
+          if (!raw) { await iso.unwatch(); return false; }
+          // null prototype: a field named __proto__ is stored as a field
+          const row = JSON.parse(raw), next = Object.assign(Object.create(null), row);
+          for (const f of Object.keys(incs)) {
+            const v = (Number(row[f]) || 0) + incs[f];
+            if (!Number.isFinite(v)) { await iso.unwatch(); throw new Error(`increment of "${f}" in "${table}" is not a finite number`); }
+            next[f] = v;
+          }
           const m = iso.multi();
           this._ixWrite(m, table, row, id, 'sRem');
           m.set(key, JSON.stringify(next));
           this._ixWrite(m, table, next, id, 'sAdd');
           await m.exec();
+          return true;
         });
       } catch (e) { if (!(e instanceof WatchError)) throw e; }
     }

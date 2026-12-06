@@ -434,7 +434,7 @@ describe('Database Adapters Integration Tests', () => {
             await q('PRAGMA foreign_keys = ON');
             await q('CREATE TABLE IF NOT EXISTS fk_parent (id INTEGER PRIMARY KEY)');
             await q('CREATE TABLE IF NOT EXISTS fk_child (pid INTEGER REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED)');
-            await expect(db.transaction(async () => { await q('INSERT INTO fk_child (pid) VALUES (99)'); })).rejects.toThrow(/FOREIGN KEY/);
+            await expect(db.transaction(async tx => { await (tx as any).query('INSERT INTO fk_child (pid) VALUES (99)'); })).rejects.toThrow(/FOREIGN KEY/);
             expect(await q('SELECT COUNT(*) AS n FROM fk_child')).toEqual([{ n: 0 }]);
             await db.transaction(async tx => { await tx.insert(txTable, { name: 'ok', n: 1 }); }); // BEGIN works again
             expect(await db.count(txTable, { name: 'ok' })).toBe(1);

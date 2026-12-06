@@ -202,6 +202,8 @@ export interface SqlDialect {
   like?: string;
   /** Value for "no limit" when only OFFSET is given (Postgres: ALL, SQLite: -1). */
   noLimit?: string;
+  /** Older text form of a Date in TEXT columns; Date filters then match rows in either form. */
+  legacyDate?(d: Date): string;
 }
 
 const SQL_CMP: Record<string, string> = { $gt: '>', $gte: '>=', $lt: '<', $lte: '<=' };
@@ -215,14 +217,18 @@ export function toSql(where: Where, d: SqlDialect, offset = 0): { clause: string
   if (!node) return { clause: '', values: [] };
   const values: any[] = [];
   const p = (v: any) => { values.push(d.value(v)); return d.param(offset + values.length); };
+  const legacy = (v: any): string | null => (v instanceof Date && d.legacyDate ? d.legacyDate(v) : null);
   const cond = (c: Cond): string => {
     const col = d.id(c.field);
+    const l = legacy(c.value);
     switch (c.op) {
-      case '$eq': return c.value === null ? `${col} IS NULL` : `${col} = ${p(c.value)}`;
-      case '$ne': return c.value === null ? `${col} IS NOT NULL` : `(${col} IS NULL OR ${col} <> ${p(c.value)})`;
+      case '$eq': return c.value === null ? `${col} IS NULL` : l ? `(${col} = ${p(c.value)} OR ${col} = ${p(l)})` : `${col} = ${p(c.value)}`;
+      case '$ne': return c.value === null ? `${col} IS NOT NULL`
+        : `(${col} IS NULL OR (${col} <> ${p(c.value)}${l ? ` AND ${col} <> ${p(l)}` : ''}))`;
       case '$in': case '$nin': {
         // null is a separate IS [NOT] NULL test: IN (NULL) never matches in SQL
-        const vals = c.value.filter((v: any) => v != null), hasNull = vals.length < c.value.length;
+        const vals = c.value.filter((v: any) => v != null).flatMap((v: any) => { const x = legacy(v); return x ? [v, x] : [v]; });
+        const hasNull = c.value.some((v: any) => v == null);
         const list = vals.length ? `${col} ${c.op === '$in' ? 'IN' : 'NOT IN'} (${vals.map(p).join(', ')})` : '';
         if (c.op === '$in') return hasNull ? (list ? `(${col} IS NULL OR ${list})` : `${col} IS NULL`) : list || '1 = 0';
         return hasNull ? (list ? `(${col} IS NOT NULL AND ${list})` : `${col} IS NOT NULL`) : list ? `(${col} IS NULL OR ${list})` : '1 = 1';
@@ -230,6 +236,14 @@ export function toSql(where: Where, d: SqlDialect, offset = 0): { clause: string
       case '$exists': return `${col} IS ${c.value ? 'NOT ' : ''}NULL`;
       case '$like': return `${col} ${d.like ?? 'LIKE'} ${p(c.value)}`;
       default: {
+        if (l) {
+          // ISO text and legacy text sort differently ('T' vs ' '), so each form compares against its own operand.
+          // Legacy text has whole seconds: with milliseconds in the operand, >= becomes > and < becomes <=.
+          const ms = (c.value as Date).getUTCMilliseconds() > 0;
+          const lop = ms && c.op === '$gte' ? '>' : ms && c.op === '$lt' ? '<=' : SQL_CMP[c.op];
+          const iso = `${col} LIKE '____-__-__T%'`;
+          return `((${iso} AND ${col} ${SQL_CMP[c.op]} ${p(c.value)}) OR (NOT ${iso} AND ${col} ${lop} ${p(l)}))`;
+        }
         const lhs = typeof c.value === 'number' && d.num ? d.num(col) : col;
         return `${lhs} ${SQL_CMP[c.op]} ${p(c.value)}`;
       }

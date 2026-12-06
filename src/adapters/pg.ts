@@ -12,6 +12,8 @@ export class PostgreSQLDatabase extends IDatabase {
   private pool: Pool | null = null;
   private _connected: boolean = false;
   private _schema = new SchemaCache();
+  /** Columns created from a null sample (as TEXT): reads and null writes must not fix their type. */
+  private _untyped = new Set<string>();
   private _connectionPromise: Promise<Pool>;
 
   constructor(config: PostgreSQLConfig) {
@@ -53,7 +55,8 @@ export class PostgreSQLDatabase extends IDatabase {
   /** Runs `fn` on one pooled client between BEGIN and COMMIT. */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
     const client = await (await this._connectionPromise).connect();
-    const tx = this.txView({ _connectionPromise: Promise.resolve(client) });
+    // its own schema cache: what it creates is invisible to others until commit, and gone on rollback
+    const tx = this.txView({ _connectionPromise: Promise.resolve(client), _schema: new SchemaCache() });
     let res: R;
     try {
       await client.query('BEGIN');
@@ -61,10 +64,7 @@ export class PostgreSQLDatabase extends IDatabase {
         // after an error inside (even one fn caught), Postgres answers COMMIT with ROLLBACK
         const r = await client.query('COMMIT');
         if (r.command !== 'COMMIT') throw new Error('Transaction was aborted by an earlier error and rolled back');
-      }, () => {
-        this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
-        return client.query('ROLLBACK').catch(() => {});
-      });
+      }, () => client.query('ROLLBACK').catch(() => {}));
     } finally {
       client.release();
     }
@@ -74,6 +74,7 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
     const keys = Object.keys(data);
+    if (this._untyped.size && this._txHooks === null) await this._retype(table, data);
     let missing = this._schema.missing(table, keys);
     if (missing && !missing.length) return;
     if (!missing) {
@@ -82,6 +83,7 @@ export class PostgreSQLDatabase extends IDatabase {
         const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} ${this._getColumnType(data[k])}`);
         await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} ("_id" SERIAL PRIMARY KEY${defs.length ? ', ' + defs.join(',') : ''})`);
         this._schema.set(table, ['_id', ...keys]);
+        this._markUntyped(table, keys, data);
         return;
       }
       this._schema.set(table, existing.map((c: any) => c.column_name));
@@ -90,6 +92,25 @@ export class PostgreSQLDatabase extends IDatabase {
     for (const key of missing) {
       await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN IF NOT EXISTS ${qi(key)} ${this._getColumnType(data[key])}`);
       this._schema.add(table, key);
+    }
+    this._markUntyped(table, missing, data);
+  }
+
+  private _markUntyped(table: string, keys: string[], data: any): void {
+    if (this._txHooks !== null) return; // a transaction's columns may roll back; they stay TEXT
+    for (const k of keys) if (k !== '_id' && data[k] == null) this._untyped.add(table + '\0' + k);
+  }
+
+  /** Gives a null-sampled column the type of its first real value, while it still holds no value. */
+  private async _retype(table: string, data: any): Promise<void> {
+    for (const k of Object.keys(data)) {
+      const id = table + '\0' + k, type = this._getColumnType(data[k]);
+      if (!this._untyped.has(id) || type === 'TEXT') continue;
+      this._untyped.delete(id);
+      const t = qi(table), c = qi(k);
+      await this.query(`DO $dbweave$ BEGIN LOCK TABLE ${t} IN ACCESS EXCLUSIVE MODE;
+        IF NOT EXISTS (SELECT 1 FROM ${t} WHERE ${c} IS NOT NULL) THEN ALTER TABLE ${t} ALTER COLUMN ${c} TYPE ${type} USING NULL; END IF; END $dbweave$`)
+        .catch(() => {}); // the column keeps TEXT; writes still work
     }
   }
 

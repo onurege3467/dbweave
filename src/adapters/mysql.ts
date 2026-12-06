@@ -261,7 +261,9 @@ export class MySQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), 
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v),
+    legacyDate: d => d.toISOString().slice(0, 19).replace('T', ' '), // Date text as releases before 1.0 wrote it
+   
     // decimal text (as in memory) read as a number, anything else NULL (a plain CAST turns 'abc' into 0)
     num: c => `(CASE WHEN ${c} REGEXP '^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' THEN CAST(${c} AS DOUBLE) END)`,
   };

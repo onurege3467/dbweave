@@ -148,4 +148,14 @@ describe('query core', () => {
     expect(sampleOf({ constructor: 'x' })).toEqual(Object.assign(Object.create(null), { constructor: 'x' }));
     expect(plainEq({}, 'constructor')).toBeUndefined();
   });
+
+  it('matches Date filters against legacy text too when the dialect has one', () => {
+    const d = { ...dialect, legacyDate: (x: Date) => x.toISOString().slice(0, 19).replace('T', ' ') };
+    const at = new Date('2026-01-01T00:00:00.500Z');
+    const eq = toSql({ t: at }, d);
+    expect(eq.clause).toBe('WHERE ("t" = ? OR "t" = ?)');
+    expect(eq.values).toEqual([at, '2026-01-01 00:00:00']);
+    expect(toSql({ t: { $gte: at } }, d).clause).toBe(`WHERE (("t" LIKE '____-__-__T%' AND "t" >= ?) OR (NOT "t" LIKE '____-__-__T%' AND "t" > ?))`);
+    expect(toSql({ t: { $in: [at] } }, d).values).toHaveLength(2);
+  });
 });

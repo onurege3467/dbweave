@@ -469,12 +469,13 @@ export class ZPackAdapter extends IDatabase {
       if (index) {
         const matches = index.get(String(value));
         if (matches) {
+          const m = matcher(where); // same predicate as a scan
           const results: T[] = [];
           for (const logicalId of matches) {
             const physicalId = this.keyIndex.get(table)!.get(logicalId);
             if (physicalId !== undefined) {
               const doc = await this.db.get(Number(physicalId));
-              if (doc) results.push(doc as unknown as T);
+              if (doc && m(doc)) results.push(doc as unknown as T);
             }
           }
           return results;

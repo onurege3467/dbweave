@@ -54,7 +54,7 @@ export abstract class IDatabase {
    * every other field read or written is the adapter's own. A nested transaction joins this one.
    */
   protected txView(overrides: Record<string, any> = {}): this {
-    const o: Record<PropertyKey, any> = { ...overrides, _txHooks: [] };
+    const o: Record<PropertyKey, any> = { ...overrides, _txHooks: [], _onCommit: [] };
     const tx: this = new Proxy(this, {
       get: (t, k, r) => (k in o ? o[k] : Reflect.get(t, k, r)),
       set: (t, k, v) => (k in o ? ((o[k] = v), true) : Reflect.set(t, k, v)),
@@ -85,6 +85,8 @@ export abstract class IDatabase {
    * so a hook may use the database again without waiting on the transaction it belongs to.
    */
   protected async afterCommit(tx: this): Promise<void> {
+    // commit-stage callbacks first (e.g. cache invalidation), so hooks never read stale state
+    for (const f of (tx as any)._onCommit as Array<() => Promise<void>>) await f();
     for (const [h, t, d] of (tx as any)._txHooks as Array<[HookType, string, any]>) await this.runHooks(h, t, d);
   }
 

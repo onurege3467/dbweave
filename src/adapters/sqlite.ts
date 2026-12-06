@@ -22,6 +22,9 @@ const sqliteNum = (c: string): string => {
   return `(CASE WHEN typeof(${c}) IN ('integer', 'real') THEN ${c} WHEN typeof(${c}) = 'text' AND ${ok} THEN CAST(${t} AS REAL) END)`;
 };
 
+/** Date text as releases before 1.0 wrote it (still matched by Date filters). */
+const legacyDate = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+
 export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
   private _ready: Promise<void>;
@@ -61,7 +64,14 @@ export class SQLiteDatabase extends IDatabase {
     return res;
   }
 
+  /** Waits for any open transaction first, unless called through that transaction's own view. */
   async query(sql: string, params: any[] = []): Promise<any> {
+    while (this._txOpen && this._txHooks === null) await this._ready;
+    return this._raw(sql, params);
+  }
+
+  /** Runs a statement right away (transaction control only). */
+  private _raw(sql: string, params: any[] = []): Promise<any> {
     return new Promise((resolve, reject) => {
       const s = sql.trim().toUpperCase();
       if (s.startsWith('SELECT') || s.startsWith('PRAGMA')) {
@@ -78,11 +88,11 @@ export class SQLiteDatabase extends IDatabase {
     const res = await this.exclusive('_ready', async open => {
       this._txOpen = true;
       try {
-        await this.query('BEGIN IMMEDIATE');
+        await this._raw('BEGIN IMMEDIATE');
         tx = this.txView({ _ready: open });
-        return await this.runTx(tx, fn, () => this.query('COMMIT'), () => {
+        return await this.runTx(tx, fn, () => this._raw('COMMIT'), () => {
           this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
-          return this.query('ROLLBACK').catch(() => {});
+          return this._raw('ROLLBACK').catch(() => {});
         });
       } finally { this._txOpen = false; }
     });
@@ -255,7 +265,7 @@ export class SQLiteDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: sqliteNum, noLimit: '-1' };
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: sqliteNum, noLimit: '-1', legacyDate };
 
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect);

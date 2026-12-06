@@ -89,7 +89,7 @@ await db.update('users', { tier: 'gold' }, { coins: { $gt: 1000 } });
 | `$eq` `$ne` | equal / not equal (plain values mean `$eq`; `1` equals `"1"`, except on MongoDB) |
 | `$gt` `$gte` `$lt` `$lte` | numeric when the operand is a number, text order otherwise |
 | `$in` `$nin` | value in / not in an array |
-| `$like` | SQL-style pattern, case-insensitive |
+| `$like` | SQL-style pattern, case-insensitive (not a regular expression) |
 | `$exists` | `true`: not null/missing, `false`: null or missing |
 | `$or` `$and` | top-level arrays of conditions, nestable |
 
@@ -191,7 +191,7 @@ Everything done through `tx` commits together; if the callback throws, all of it
 | SQLite | `BEGIN IMMEDIATE` on the single connection |
 | MongoDB | a session transaction; needs a replica set or sharded cluster |
 | JSON, TOON | snapshot / restore in memory; nothing uncommitted is saved, even on exit |
-| ZPack | writes go to the file behind a synced undo marker; a rollback, or the next open after a crash, cuts them off. `vacuum` is refused inside a transaction. |
+| ZPack | writes go to the file behind a synced undo marker; a rollback, or the next open after a crash, cuts them off. `vacuum` is refused inside a transaction. Crash safety relies on syncing the directory; where the OS cannot (e.g. Windows) the marker is only as durable as the file system makes it. |
 | Redis | not supported (Redis cannot roll back); throws. Single operations are already atomic. |
 
 On SQLite, JSON, TOON and ZPack other operations wait until the transaction ends, so inside the callback use `tx`, never `db`: an operation on `db` there would wait for the transaction it is part of.
