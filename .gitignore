@@ -3,5 +3,5 @@ dist/
 *.log
 .env
 coverage/
-test.sqlite
+test.sqlite*
 test_db.*

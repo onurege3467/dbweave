@@ -13,12 +13,15 @@ export class JsonDatabase extends IDatabase {
   private saveDebounceTimeout: NodeJS.Timeout | null = null;
   private saveInterval: number;
   private initPromise: Promise<void>;
+  private maxIds = new Map<string, number>();
+  private pretty: boolean;
 
   constructor(config: JsonConfig) {
     super();
     if (!config || !config.path) throw new Error('JsonDB: "path" gereklidir.');
     this.filePath = config.path;
     this.saveInterval = config.saveInterval || 500;
+    this.pretty = config.pretty ?? false;
     process.on('exit', () => this.flushSync());
     this.initPromise = this._load();
   }
@@ -40,6 +43,25 @@ export class JsonDatabase extends IDatabase {
       if (error.code === 'ENOENT') { this.db = {}; await this._saveNow(); }
       else { this.db = {}; }
     }
+  }
+
+  private _nextId(table: string): number {
+    let max = this.maxIds.get(table) ?? -1;
+    if (max < 0) {
+      max = 0;
+      for (const row of this.db[table]) if (row._id > max) max = row._id;
+    }
+    this.maxIds.set(table, ++max);
+    return max;
+  }
+
+  private _serialize(): string {
+    return this.pretty ? this._serialize() : JSON.stringify(this.db);
+  }
+
+  private _matches(row: any, where: Record<string, any>, keys: string[]): boolean {
+    for (const k of keys) if (String(row[k]) !== String(where[k])) return false;
+    return true;
   }
 
   private _queueRequest<T>(operation: () => T): Promise<T> {
@@ -72,12 +94,12 @@ export class JsonDatabase extends IDatabase {
     if (!this.isDirty) return;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
-    try { await fs.writeFile(this.filePath, JSON.stringify(this.db, null, 2)); this.isDirty = false; }
+    try { await fs.writeFile(this.filePath, this._serialize()); this.isDirty = false; }
     catch (error) { console.error("JsonDB save error:", error); }
   }
 
   private flushSync(): void {
-    if (this.isDirty) { try { writeFileSync(this.filePath, JSON.stringify(this.db, null, 2)); this.isDirty = false; } catch (error) { } }
+    if (this.isDirty) { try { writeFileSync(this.filePath, this._serialize()); this.isDirty = false; } catch (error) { } }
   }
 
   async ensureTable(table: string): Promise<void> {
@@ -90,8 +112,7 @@ export class JsonDatabase extends IDatabase {
     return this._execute('insert', table, async () => {
       await this.ensureTable(table);
       return this._queueRequest(() => {
-        const maxId = this.db[table].reduce((max, row) => (row._id > max ? row._id : max), 0);
-        const newId = maxId + 1;
+        const newId = this._nextId(table);
         const newRow = { _id: newId, ...data };
         this.db[table].push(newRow);
         this.runHooks('afterInsert', table, newRow);
@@ -106,9 +127,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        this.db[table].forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) { Object.assign(row, data); affected++; }
-        });
+        const keys = Object.keys(where);
+        for (const row of this.db[table]) if (this._matches(row, where, keys)) { Object.assign(row, data); affected++; }
         this.runHooks('afterUpdate', table, { affected });
         return affected;
       });
@@ -121,7 +141,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         const initial = this.db[table].length;
-        this.db[table] = this.db[table].filter(row => !Object.keys(where).every(k => String(row[k]) === String(where[k])));
+        const keys = Object.keys(where);
+        this.db[table] = this.db[table].filter(row => !this._matches(row, where, keys));
         const affected = initial - this.db[table].length;
         this.runHooks('afterDelete', table, { affected });
         return affected;
@@ -132,16 +153,21 @@ export class JsonDatabase extends IDatabase {
   async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
     return this._execute('select', table, async () => {
       await this.initPromise;
-      const results = where && Object.keys(where).length > 0
-        ? (this.db[table] || []).filter(row => Object.keys(where).every(k => String(row[k]) === String(where[k])))
-        : (this.db[table] || []);
-      return JSON.parse(JSON.stringify(results)) as T[];
+      const rows = this.db[table] || [];
+      const keys = where ? Object.keys(where) : [];
+      const results = keys.length ? rows.filter(row => this._matches(row, where!, keys)) : rows;
+      return structuredClone(results) as T[];
     });
   }
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
-    return res[0] || null;
+    return this._execute('selectOne', table, async () => {
+      await this.initPromise;
+      const rows = this.db[table] || [];
+      const keys = where ? Object.keys(where) : [];
+      const row = keys.length ? rows.find(r => this._matches(r, where!, keys)) : rows[0];
+      return row ? structuredClone(row) as T : null;
+    });
   }
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
@@ -154,8 +180,7 @@ export class JsonDatabase extends IDatabase {
       if (!dataArray.length) return 0;
       await this.ensureTable(table);
       return this._queueRequest(() => {
-        let maxId = this.db[table].reduce((max, row) => (row._id > max ? row._id : max), 0);
-        dataArray.forEach(data => { maxId++; this.db[table].push({ _id: maxId, ...data }); });
+        for (const data of dataArray) this.db[table].push({ _id: this._nextId(table), ...data });
         return dataArray.length;
       });
     });
@@ -166,12 +191,13 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        this.db[table].forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) {
-            for (const [f, v] of Object.entries(incs)) row[f] = (Number(row[f]) || 0) + v;
+        const keys = Object.keys(where);
+        for (const row of this.db[table]) {
+          if (this._matches(row, where, keys)) {
+            for (const f in incs) row[f] = (Number(row[f]) || 0) + incs[f];
             affected++;
           }
-        });
+        }
         return affected;
       });
     });

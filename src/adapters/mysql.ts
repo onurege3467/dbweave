@@ -1,12 +1,17 @@
 import { IDatabase } from '../core/IDatabase';
 import mysql, { Pool } from "mysql2/promise";
 import { MySQLConfig } from '../core/types';
+import { SchemaCache } from '../core/schemaCache';
+
+/** Quotes a MySQL identifier. */
+const qi = (id: string | undefined) => '`' + String(id).replace(/`/g, '``') + '`';
+
 
 export class MySQLDatabase extends IDatabase {
   private config: MySQLConfig;
   private pool: Pool | null = null;
-  private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
   private _connected: boolean = false;
+  private _schema = new SchemaCache();
   private _connectionPromise: Promise<Pool>;
 
   constructor(config: MySQLConfig) {
@@ -22,9 +27,7 @@ export class MySQLDatabase extends IDatabase {
           password: config.password,
         });
 
-        await connection.query(`CREATE DATABASE IF NOT EXISTS
-${config.database}
-`);
+        await connection.query(`CREATE DATABASE IF NOT EXISTS ${qi(config.database)}`);
         await connection.end();
 
         this.pool = mysql.createPool({
@@ -42,10 +45,7 @@ ${config.database}
 
         this._connected = true;
         resolve(this.pool);
-        this._processQueue();
       } catch (error) {
-        this._queue.forEach(q => q.reject(error));
-        this._queue = [];
         reject(error);
       }
     });
@@ -53,21 +53,14 @@ ${config.database}
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
     const start = Date.now();
-    const execute = async () => {
-      const res = await fn();
-      this.recordMetric(op, table, Date.now() - start);
-      return res;
-    };
-    if (this._connected) return execute();
-    return new Promise((resolve, reject) => this._queue.push({ operation: execute, resolve, reject }));
-  }
-
-  private async _processQueue(): Promise<void> {
-    if (!this._connected) return;
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) { try { item.resolve(await item.operation()); } catch (error) { item.reject(error); } }
-    }
+    const res = await fn().catch(e => {
+      // Table changed outside dbweave: drop cached schema and retry once
+      if (!['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR'].includes(e?.code)) throw e;
+      this._schema.forget(table);
+      return fn();
+    });
+    this.recordMetric(op, table, Date.now() - start);
+    return res;
   }
 
   async query(sql: string, params: any[] = []): Promise<any> {
@@ -88,35 +81,27 @@ ${config.database}
     }
   }
 
-  private async _ensureMissingColumns(table: string, data: Record<string, any>): Promise<void> {
-    const existingColumns: any[] = await this.query(`DESCRIBE
-${table}
-`).catch(() => []);
-    const columnNames = existingColumns.map(col => col.Field);
-    for (const key of Object.keys(data)) {
-      if (key !== '_id' && !columnNames.includes(key)) {
-        await this.query(`ALTER TABLE
-${table}
- ADD COLUMN
-${key}
- TEXT`);
-      }
-    }
-  }
-
   async ensureTable(table: string, data: any = {}): Promise<void> {
-    const escapedTable = mysql.escape(table);
-    const tables: any[] = await this.query(`SHOW TABLES LIKE ${escapedTable}`);
-    if (tables.length === 0) {
-      const defs = Object.keys(data).map(k => `
-${k}
- TEXT`);
-      const columnsPart = defs.length > 0 ? ', ' + defs.join(", ") : '';
-      await this.query(`CREATE TABLE
-${table}
- (_id INT PRIMARY KEY AUTO_INCREMENT ${columnsPart}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-    } else {
-      await this._ensureMissingColumns(table, data);
+    const keys = Object.keys(data);
+    let missing = this._schema.missing(table, keys);
+    if (missing && !missing.length) return;
+    if (!missing) {
+      const cols: any[] = await this.query(
+        'SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?', [table]);
+      if (!cols.length) {
+        const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} TEXT`);
+        await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} (_id INT PRIMARY KEY AUTO_INCREMENT${defs.length ? ', ' + defs.join(', ') : ''}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        this._schema.set(table, ['_id', ...keys]);
+        return;
+      }
+      this._schema.set(table, cols.map(c => c.c));
+      missing = this._schema.missing(table, keys)!;
+    }
+    for (const key of missing) {
+      await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN ${qi(key)} TEXT`).catch(e => {
+        if (e.code !== 'ER_DUP_FIELDNAME') throw e;
+      });
+      this._schema.add(table, key);
     }
   }
 
@@ -125,11 +110,7 @@ ${table}
     return this._execute('insert', table, async () => {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
-      const sql = `INSERT INTO
-${table}
- (${keys.map(k => `
-${k}
-`).join(",")}) VALUES (${keys.map(() => '?').join(",")})`;
+      const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map(() => '?').join(",")})`;
       const result = await this.query(sql, Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
       const finalData = { _id: result.insertId, ...data };
       await this.runHooks('afterInsert', table, finalData);
@@ -141,15 +122,9 @@ ${k}
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...where });
-      const set = Object.keys(data).map(k => `
-${k}
- = ?`).join(", ");
+      const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(", ");
       const wKeys = Object.keys(where);
-      const sql = `UPDATE
-${table}
- SET ${set} WHERE ${wKeys.map(k => `
-${k}
- = ?`).join(" AND ")}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} WHERE ${wKeys.map(k => `${qi(k)} = ?`).join(" AND ")}`;
       const result = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v)]);
       return result.affectedRows;
     });
@@ -160,12 +135,8 @@ ${k}
     return this._execute('delete', table, async () => {
       await this.ensureTable(table, where);
       const keys = Object.keys(where);
-      const whereClause = keys.length > 0 ? `WHERE ${keys.map(k => `
-${k}
- = ?`).join(" AND ")}` : '';
-      const sql = `DELETE FROM
-${table}
- ${whereClause}`;
+      const whereClause = keys.length > 0 ? `WHERE ${keys.map(k => `${qi(k)} = ?`).join(" AND ")}` : '';
+      const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const result = await this.query(sql, Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
       return result.affectedRows;
     });
@@ -175,11 +146,7 @@ ${table}
     return this._execute('select', table, async () => {
       await this.ensureTable(table, where || {});
       const keys = where ? Object.keys(where) : [];
-      const sql = `SELECT * FROM
-${table}
- ` + (keys.length ? ' WHERE ' + keys.map(k => `
-${k}
- = ?`).join(" AND ") : '');
+      const sql = `SELECT * FROM ${qi(table)} ` + (keys.length ? ' WHERE ' + keys.map(k => `${qi(k)} = ?`).join(" AND ") : '');
       const rows = await this.query(sql, keys.map(k => typeof where![k] === 'object' ? JSON.stringify(where![k]) : where![k]));
       return rows.map((row: any) => {
         const nr: any = {};
@@ -206,11 +173,7 @@ ${k}
       const keys = Object.keys(dataArray[0]);
       const placeholders = dataArray.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
       const values = dataArray.flatMap(obj => keys.map(k => this._serializeValue(obj[k])));
-      const sql = `INSERT INTO
-${table}
- (${keys.map(k => `
-${k}
-`).join(",")}) VALUES ${placeholders}`;
+      const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES ${placeholders}`;
       const result = await this.query(sql, values);
       return result.affectedRows;
     });
@@ -219,17 +182,9 @@ ${k}
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, where);
-      const set = Object.keys(incs).map(f => `
-${f}
- =
-${f}
- + ?`).join(', ');
+      const set = Object.keys(incs).map(f => `${qi(f)} = ${qi(f)} + ?`).join(', ');
       const wKeys = Object.keys(where);
-      const sql = `UPDATE
-${table}
- SET ${set} WHERE ${wKeys.map(k => `
-${k}
- = ?`).join(" AND ")}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} WHERE ${wKeys.map(k => `${qi(k)} = ?`).join(" AND ")}`;
       const result = await this.query(sql, [...Object.values(incs), ...Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v)]);
       return result.affectedRows;
     });
@@ -262,9 +217,7 @@ ${k}
     const keys = Object.keys(where);
     if (!keys.length) return { whereClause: '', values: [] };
     return {
-      whereClause: 'WHERE ' + keys.map(k => `
-${k}
- = ?`).join(' AND '),
+      whereClause: 'WHERE ' + keys.map(k => `${qi(k)} = ?`).join(' AND '),
       values: Object.values(where).map(v => this._serializeValue(v))
     };
   }

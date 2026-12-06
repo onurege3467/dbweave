@@ -1,12 +1,14 @@
 import { IDatabase } from '../core/IDatabase';
 import { Pool } from 'pg';
 import { PostgreSQLConfig } from '../core/types';
+import { SchemaCache } from '../core/schemaCache';
 
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
   private pool: Pool | null = null;
   private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
   private _connected: boolean = false;
+  private _schema = new SchemaCache();
   private _connectionPromise: Promise<Pool>;
 
   constructor(config: PostgreSQLConfig) {
@@ -31,10 +33,15 @@ export class PostgreSQLDatabase extends IDatabase {
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
     const start = Date.now();
-    const res = await fn();
+    const res = await fn().catch(e => {
+      // Table changed outside dbweave: drop cached schema and retry once
+      if (!['42P01', '42703'].includes(e?.code)) throw e;
+      this._schema.forget(table);
+      return fn();
+    });
     this.recordMetric(op, table, Date.now() - start);
     return res;
-  };
+  }
 
   private async _processQueue(): Promise<void> {
     if (!this._connected) return;
@@ -51,18 +58,23 @@ export class PostgreSQLDatabase extends IDatabase {
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
-    const tables = await this.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1`, [table]);
-    if (tables.length === 0) {
-      const defs = Object.keys(data).map(k => `"${k}" ${this._getColumnType(data[k])}`);
-      await this.query(`CREATE TABLE "${table}" ("_id" SERIAL PRIMARY KEY ${defs.length ? ', ' + defs.join(",") : ''})`);
-    } else {
+    const keys = Object.keys(data);
+    let missing = this._schema.missing(table, keys);
+    if (missing && !missing.length) return;
+    if (!missing) {
       const existing = await this.query(`SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = 'public'`, [table]);
-      const names = existing.map((c: any) => c.column_name);
-      for (const key of Object.keys(data)) {
-        if (key !== '_id' && !names.includes(key)) {
-          await this.query(`ALTER TABLE "${table}" ADD COLUMN "${key}" ${this._getColumnType(data[key])}`);
-        }
+      if (!existing.length) {
+        const defs = keys.filter(k => k !== '_id').map(k => `"${k}" ${this._getColumnType(data[k])}`);
+        await this.query(`CREATE TABLE IF NOT EXISTS "${table}" ("_id" SERIAL PRIMARY KEY${defs.length ? ', ' + defs.join(',') : ''})`);
+        this._schema.set(table, ['_id', ...keys]);
+        return;
       }
+      this._schema.set(table, existing.map((c: any) => c.column_name));
+      missing = this._schema.missing(table, keys)!;
+    }
+    for (const key of missing) {
+      await this.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${key}" ${this._getColumnType(data[key])}`);
+      this._schema.add(table, key);
     }
   }
 
@@ -136,8 +148,29 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    for (const d of dataArray) await this.insert(table, d);
-    return dataArray.length;
+    return this._execute('bulkInsert', table, async () => {
+      await this.ensureTable(table, dataArray[0]);
+      const keys = Object.keys(dataArray[0]);
+      const cols = keys.map(k => `"${k}"`).join(',');
+      const chunk = Math.max(1, Math.floor(60000 / Math.max(1, keys.length))); // pg limit: 65535 params
+      const client = await (await this._connectionPromise).connect();
+      try {
+        await client.query('BEGIN');
+        for (let i = 0; i < dataArray.length; i += chunk) {
+          const rows = dataArray.slice(i, i + chunk);
+          const values: any[] = [];
+          const tuples = rows.map(r => `(${keys.map(k => { values.push(this._serializeValue(r[k])); return `$${values.length}`; }).join(',')})`);
+          await client.query(`INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')}`, values);
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+      } finally {
+        client.release();
+      }
+      return dataArray.length;
+    });
   }
 
   async increment(table: string, incs: Record<string, number>, where: any): Promise<number> {

@@ -3,11 +3,13 @@ import sqlite3 from 'sqlite3';
 import fs from 'fs';
 import path from 'path';
 import { SQLiteConfig } from '../core/types';
+import { SchemaCache } from '../core/schemaCache';
 
 export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
   private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
   private _isOpen: boolean = false;
+  private _schema = new SchemaCache();
 
   constructor(config: SQLiteConfig) {
     super();
@@ -20,9 +22,14 @@ export class SQLiteDatabase extends IDatabase {
     this.db = new sqlite3.Database(config.path, (err) => {
       if (err) {
         this._flushQueueWithError(err);
-      } else {
+      } else if (config.wal === false) {
         this._isOpen = true;
         this._flushQueue();
+      } else {
+        this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;', () => {
+          this._isOpen = true;
+          this._flushQueue();
+        });
       }
     });
   }
@@ -44,7 +51,12 @@ export class SQLiteDatabase extends IDatabase {
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
     const operation = async () => {
         const start = Date.now();
-        const res = await fn();
+        const res = await fn().catch(e => {
+          // Table changed outside dbweave: drop cached schema and retry once
+          if (!/no such (table|column)|has no column/i.test(e?.message)) throw e;
+          this._schema.forget(table);
+          return fn();
+        });
         this.recordMetric(op, table, Date.now() - start);
         return res;
     };
@@ -67,18 +79,25 @@ export class SQLiteDatabase extends IDatabase {
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
-    try {
-      await this.query(`SELECT 1 FROM "${table}" LIMIT 1`);
+    const keys = Object.keys(data);
+    let missing = this._schema.missing(table, keys);
+    if (missing && !missing.length) return;
+    if (!missing) {
       const info: any[] = await this.query(`PRAGMA table_info("${table}")`);
-      const names = info.map(c => c.name);
-      for (const key of Object.keys(data)) {
-        if (key !== '_id' && !names.includes(key)) {
-          await this.query(`ALTER TABLE "${table}" ADD COLUMN "${key}" TEXT`);
-        }
+      if (!info.length) {
+        const defs = keys.filter(k => k !== '_id').map(k => `"${k}" TEXT`);
+        await this.query(`CREATE TABLE IF NOT EXISTS "${table}" (_id INTEGER PRIMARY KEY AUTOINCREMENT${defs.length ? ', ' + defs.join(',') : ''})`);
+        this._schema.set(table, ['_id', ...keys]);
+        return;
       }
-    } catch {
-      const defs = Object.keys(data).map(k => `"${k}" TEXT`);
-      await this.query(`CREATE TABLE "${table}" (_id INTEGER PRIMARY KEY AUTOINCREMENT ${defs.length ? ', ' + defs.join(',') : ''})`);
+      this._schema.set(table, info.map(c => c.name));
+      missing = this._schema.missing(table, keys)!;
+    }
+    for (const key of missing) {
+      await this.query(`ALTER TABLE "${table}" ADD COLUMN "${key}" TEXT`).catch(e => {
+        if (!/duplicate column/i.test(e.message)) throw e;
+      });
+      this._schema.add(table, key);
     }
   }
 
@@ -148,10 +167,11 @@ export class SQLiteDatabase extends IDatabase {
       await this.query('BEGIN TRANSACTION');
       try {
         const keys = Object.keys(dataArray[0]);
-        const sql = `INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`;
-        for (const d of dataArray) {
-          await this.query(sql, Object.values(d).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
-        }
+        const stmt = this.db.prepare(`INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`);
+        await new Promise<void>((resolve, reject) => {
+          for (const d of dataArray) stmt.run(keys.map(k => typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), (e: any) => e && reject(e));
+          stmt.finalize(e => e ? reject(e) : resolve());
+        });
         await this.query('COMMIT');
         return dataArray.length;
       } catch (error) {
