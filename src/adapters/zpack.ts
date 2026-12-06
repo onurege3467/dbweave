@@ -4,7 +4,7 @@ const fsp = fs.promises;
 import path from 'path';
 import zlib from 'zlib';
 import { ZPackConfig } from '../core/types';
-import { matcher } from '../core/query';
+import { matcher, plainEq } from '../core/query';
 
 /**
  * ZPackDatabase: Low-level Binary Storage
@@ -361,8 +361,9 @@ export class ZPackAdapter extends IDatabase {
   private async _rawSelect<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
     await this.ensureTable(table);
     if (where && Object.keys(where).length === 1) {
-      const [field, value] = Object.entries(where)[0];
-      const index = this.secondary.get(table)?.get(field);
+      const field = Object.keys(where)[0];
+      const value = plainEq(where, field);
+      const index = value != null ? this.secondary.get(table)?.get(field) : undefined;
       if (index) {
         const matches = index.get(String(value));
         if (matches) {

@@ -2,7 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import mysql, { Pool } from "mysql2/promise";
 import { MySQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
-import { toSql, SqlDialect } from '../core/query';
+import { toSql, SqlDialect, sampleOf } from '../core/query';
 
 /** Quotes a MySQL identifier. */
 const qi = (id: string | undefined) => '`' + String(id).replace(/`/g, '``') + '`';
@@ -123,7 +123,7 @@ export class MySQLDatabase extends IDatabase {
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
-      await this.ensureTable(table, { ...data, ...where });
+      await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(", ");
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
@@ -135,7 +135,7 @@ export class MySQLDatabase extends IDatabase {
   async delete(table: string, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
     return this._execute('delete', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const result = await this.query(`DELETE FROM ${qi(table)} ${whereClause}`, values);
       return result.affectedRows;
@@ -144,7 +144,7 @@ export class MySQLDatabase extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, where || {});
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
       return rows.map((row: any) => {
@@ -181,7 +181,7 @@ export class MySQLDatabase extends IDatabase {
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {
     return this._execute('increment', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const set = Object.keys(incs).map(f => `${qi(f)} = ${qi(f)} + ?`).join(', ');
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
@@ -212,7 +212,7 @@ export class MySQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v) };
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: c => `CAST(${c} AS DOUBLE)` };
 
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect);

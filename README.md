@@ -51,6 +51,29 @@ Every adapter implements the same methods:
 | `getMetrics()` | timing and cache stats |
 | `close()` | — |
 
+### Query operators
+
+`where` accepts plain values (equality) or operators, the same on every adapter:
+
+```ts
+await db.select('users', {
+  age: { $gte: 18, $lt: 65 },
+  role: { $in: ['admin', 'mod'] },
+  name: { $like: 'a%' },            // % any run, _ one char; case-insensitive
+  $or: [{ banned: false }, { banned: { $exists: false } }],
+});
+await db.update('users', { tier: 'gold' }, { coins: { $gt: 1000 } });
+```
+
+| Operator | Meaning |
+|---|---|
+| `$eq` `$ne` | equal / not equal (plain values mean `$eq`; `1` equals `"1"`, except on MongoDB) |
+| `$gt` `$gte` `$lt` `$lte` | numeric when the operand is a number, text order otherwise |
+| `$in` `$nin` | value in / not in an array |
+| `$like` | SQL-style pattern, case-insensitive |
+| `$exists` | `true`: not null/missing, `false`: null or missing |
+| `$or` `$and` | top-level arrays of conditions, nestable |
+
 ### Config per adapter
 
 ```ts

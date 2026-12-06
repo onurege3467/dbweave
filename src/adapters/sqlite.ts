@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { SQLiteConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
-import { toSql, SqlDialect } from '../core/query';
+import { toSql, SqlDialect, sampleOf } from '../core/query';
 
 /** Backtick-quoted identifier: unlike "x", an unknown name errors instead of becoming a string literal. */
 const qi = (id: string) => '`' + String(id).replace(/`/g, '``') + '`';
@@ -95,7 +95,7 @@ export class SQLiteDatabase extends IDatabase {
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
-      await this.ensureTable(table, { ...data, ...where });
+      await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(',');
       const { whereClause, values: whereValues } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
@@ -107,7 +107,7 @@ export class SQLiteDatabase extends IDatabase {
   async delete(table: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
     return this._execute('delete', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const res = await this.query(sql, values);
@@ -117,7 +117,7 @@ export class SQLiteDatabase extends IDatabase {
 
   async select<T = any>(table: string, where: any = null): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, where || {});
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
       return rows.map((r: any) => {
@@ -173,7 +173,7 @@ export class SQLiteDatabase extends IDatabase {
 
   async increment(table: string, incs: any, where: any): Promise<number> {
     return this._execute('increment', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const set = Object.keys(incs).map(f => `${qi(f)} = CAST(${qi(f)} AS NUMERIC) + ?`);
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
@@ -201,7 +201,7 @@ export class SQLiteDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v) };
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: c => `CAST(${c} AS REAL)` };
 
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect);

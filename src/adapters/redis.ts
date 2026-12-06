@@ -1,7 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { createClient, RedisClientType } from 'redis';
 import { RedisConfig } from '../core/types';
-import { matcher } from '../core/query';
+import { matcher, plainEq } from '../core/query';
 
 export class RedisDatabase extends IDatabase {
   private config: RedisConfig;
@@ -77,7 +77,8 @@ export class RedisDatabase extends IDatabase {
    * Anything else, `id` included, scans the table's index since it may match many rows.
    */
   private async _find(table: string, where: Record<string, any> = {}): Promise<any[]> {
-    if (where._id != null) return this._load(table, [String(where._id)], where);
+    const id = plainEq(where, '_id');
+    if (id != null) return this._load(table, [String(id)], where);
     return this._load(table, await this.client!.sMembers(this._idxKey(table)), where);
   }
 

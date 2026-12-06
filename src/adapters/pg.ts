@@ -2,7 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import { Pool } from 'pg';
 import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
-import { toSql, SqlDialect } from '../core/query';
+import { toSql, SqlDialect, sampleOf } from '../core/query';
 
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
@@ -84,7 +84,7 @@ export class PostgreSQLDatabase extends IDatabase {
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
-      await this.ensureTable(table, { ...data, ...where });
+      await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const dataKeys = Object.keys(data);
       const set = dataKeys.map((k, i) => `"${k}" = $${i + 1}`).join(",");
       const { whereClause, values: whereValues } = this._buildWhereClause(where, dataKeys.length);
@@ -98,7 +98,7 @@ export class PostgreSQLDatabase extends IDatabase {
   async delete(table: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
     return this._execute('delete', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `DELETE FROM "${table}" ${whereClause}`;
       const pool = await this._connectionPromise;
@@ -109,7 +109,7 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async select<T = any>(table: string, where: any = null): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, where || {});
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const rows = await this.query(`SELECT * FROM "${table}" ${whereClause}`, values);
       return rows.map((r: any) => {
@@ -188,7 +188,7 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async increment(table: string, incs: Record<string, number>, where: any): Promise<number> {
     return this._execute('increment', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const incKeys = Object.keys(incs);
       const set = incKeys.map((f, i) => `"${f}" = "${f}" + $${i + 1}`).join(',');
       const { whereClause, values } = this._buildWhereClause(where, incKeys.length);
@@ -221,7 +221,7 @@ export class PostgreSQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v) };
+  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v), like: 'ILIKE' };
 
   private _buildWhereClause(where: Record<string, any> | null, offset: number = 0): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect, offset);

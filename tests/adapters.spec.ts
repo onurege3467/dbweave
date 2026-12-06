@@ -259,6 +259,26 @@ describe('Database Adapters Integration Tests', () => {
         expect(rows.find((r: any) => r.label === 'B').extra).toBe('x');
       });
 
+      it('should support query operators', async () => {
+        await db.bulkInsert(testTable, [
+          { kind: 'op', name: 'Alice', age: 30, role: 'admin' },
+          { kind: 'op', name: 'bob', age: 9, role: 'user', tag: 'x' },
+          { kind: 'op', name: 'Carol', age: 45, role: 'guest' },
+        ]);
+        const names = async (where: any) => (await db.select(testTable, { kind: 'op', ...where })).map((r: any) => r.name).sort();
+        expect(await names({ age: { $gt: 10 } })).toEqual(['Alice', 'Carol']);
+        expect(await names({ age: { $gte: 9, $lt: 31 } })).toEqual(['Alice', 'bob']);
+        expect(await names({ role: { $ne: 'admin' } })).toEqual(['Carol', 'bob']);
+        expect(await names({ role: { $in: ['admin', 'user'] } })).toEqual(['Alice', 'bob']);
+        expect(await names({ role: { $nin: ['admin'] } })).toEqual(['Carol', 'bob']);
+        expect(await names({ tag: { $exists: true } })).toEqual(['bob']);
+        expect(await names({ name: { $like: 'a%' } })).toEqual(['Alice']);
+        expect(await names({ $or: [{ role: 'admin' }, { age: { $gt: 40 } }] })).toEqual(['Alice', 'Carol']);
+        expect(await db.update(testTable, { role: 'senior' }, { kind: 'op', age: { $gte: 30 } })).toBe(2);
+        expect(await db.delete(testTable, { kind: 'op', age: { $lt: 10 } })).toBe(1);
+        expect(await names({})).toEqual(['Alice', 'Carol']);
+      });
+
       it('should run insert hooks for bulk rows', async () => {
         const seen: any[] = [];
         const before = (_t: string, row: any) => { if (row.kind === 'hooked') row.stamped = 'yes'; };
