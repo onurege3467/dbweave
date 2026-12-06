@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [18, 20, 22]
+    # Same ports and credentials as docker-compose.test.yml / .env.test
+    services:
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: dbweave, MYSQL_DATABASE: dbweave_test }
+        ports: ["3407:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -pdbweave" --health-interval 2s --health-retries 60
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: dbweave, POSTGRES_PASSWORD: dbweave, POSTGRES_DB: dbweave_test }
+        ports: ["5433:5432"]
+        options: --health-cmd "pg_isready -U dbweave" --health-interval 2s --health-retries 60
+      mongo:
+        image: mongo:7
+        ports: ["27018:27017"]
+        options: --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1})'" --health-interval 2s --health-retries 60
+      redis:
+        image: redis:7-alpine
+        ports: ["6380:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+      - run: npm run test:db
+      - run: npm run build
