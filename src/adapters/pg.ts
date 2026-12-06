@@ -141,20 +141,22 @@ export class PostgreSQLDatabase extends IDatabase {
     const inserted: any[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
-      // Group rows by the columns they actually set: an absent column keeps its database default
-      // (e.g. SERIAL _id) instead of being sent as NULL.
-      const groups = new Map<string, { keys: string[]; rows: any[] }>();
+      // Runs of consecutive rows with the same own columns share one INSERT (input order is kept).
+      // An omitted column keeps its database default; an explicit undefined is NULL, except _id,
+      // which is left out so SERIAL still generates it.
+      const groups: { sig: string; keys: string[]; rows: any[] }[] = [];
       for (const r of dataArray) {
-        const keys = Object.keys(r).filter(k => r[k] !== undefined);
+        const keys = Object.keys(r).filter(k => !(k === '_id' && r[k] == null));
         const sig = JSON.stringify(keys);
-        if (!groups.has(sig)) groups.set(sig, { keys, rows: [] });
-        groups.get(sig)!.rows.push(r);
+        const last = groups[groups.length - 1];
+        if (last && last.sig === sig) last.rows.push(r);
+        else groups.push({ sig, keys, rows: [r] });
       }
       const client = await (await this._connectionPromise).connect();
       inserted.length = 0;
       try {
         await client.query('BEGIN');
-        for (const { keys, rows: group } of groups.values()) {
+        for (const { keys, rows: group } of groups) {
           const cols = keys.map(k => `"${k}"`).join(',');
           // pg allows 65535 params per statement; rows with no columns go one by one (DEFAULT VALUES)
           const chunk = keys.length ? Math.floor(60000 / keys.length) : 1;
@@ -165,7 +167,7 @@ export class PostgreSQLDatabase extends IDatabase {
             const res = await client.query(keys.length
               ? `INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`
               : `INSERT INTO "${table}" DEFAULT VALUES RETURNING "_id"`, values);
-            res.rows.forEach((r: any, j: number) => inserted.push({ _id: r._id, ...rows[j] }));
+            res.rows.forEach((r: any, j: number) => inserted.push({ ...rows[j], _id: r._id }));
           }
         }
         await client.query('COMMIT');

@@ -215,3 +215,59 @@ describe('Review round 3', () => {
     await db.close();
   });
 });
+
+describe('Review round 4', () => {
+  it('JSON bulkInsert is atomic when a row cannot be stored', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'atomic.json') } });
+    await db.insert('t', { a: 0 });
+    await expect(db.bulkInsert('t', [{ a: 1 }, { a: 2, f: () => 1 }])).rejects.toThrow();
+    expect(await db.select('t')).toHaveLength(1);
+    expect(await db.insert('t', { a: 3 })).toBe(2); // counter untouched
+    await db.close();
+  });
+
+  it('JSON bulkInsert id overflow leaves table and counter unchanged', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'overflow.json') } });
+    await db.insert('t', { _id: Number.MAX_SAFE_INTEGER - 1 });
+    await expect(db.bulkInsert('t', [{ a: 1 }, { a: 2 }])).rejects.toThrow(/MAX_SAFE_INTEGER/);
+    expect(await db.select('t')).toHaveLength(1);
+    await db.close();
+  });
+
+  it('JSON bulk afterInsert payloads are snapshots', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'snap.json') } });
+    const seen: any[] = [];
+    db.on('afterInsert', async (_t, row) => { await db.update('t', { a: 99 }, { _id: row._id }); seen.push(row.a); });
+    await db.bulkInsert('t', [{ a: 1 }]);
+    expect(seen).toEqual([1]);
+    await db.close();
+  });
+
+  it('bulk columns come from own keys only', async () => {
+    const db: any = createDatabase({ adapter: 'sqlite', config: { path: path.join(tmp, 'ownkeys.sqlite') } });
+    const row = Object.create({ inherited: 'x' }); row.name = 'A';
+    await db.bulkInsert('o', [row]);
+    const info = await db.query('PRAGMA table_info(o)');
+    expect(info.map((c: any) => c.name)).not.toContain('inherited');
+    await db.close();
+  });
+});
+
+(livePg ? describe : describe.skip)('Postgres round 4 (live)', () => {
+  it('keeps input order, returned _id wins, explicit undefined is NULL', async () => {
+    const db = createDatabase({ adapter: 'postgres', config: {
+      host: process.env.PG_HOST, port: Number(process.env.PG_PORT), username: process.env.PG_USER,
+      password: process.env.PG_PASSWORD, database: process.env.PG_DB } });
+    const seen: any[] = [];
+    db.on('afterInsert', (_t, row) => { seen.push(row); });
+    const t = 'reg4_pg_' + Date.now();
+    await db.bulkInsert(t, [{ name: 'a', note: 'x' }, { name: 'b' }, { _id: undefined, name: 'c', note: undefined }]);
+    expect(seen.map(r => r.name)).toEqual(['a', 'b', 'c']);
+    expect(seen.every(r => typeof r._id === 'number')).toBe(true);
+    const ids = seen.map(r => r._id);
+    expect([...ids].sort((x, y) => x - y)).toEqual(ids); // ids follow input order
+    expect((await db.selectOne(t, { name: 'c' })).note).toBeNull();
+    await db.delete(t, {});
+    await db.close();
+  });
+});

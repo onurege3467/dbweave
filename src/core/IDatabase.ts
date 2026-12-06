@@ -44,7 +44,7 @@ export abstract class IDatabase {
     const sample: Record<string, any> = Object.create(null);
     for (const row of rows) {
       await this.runHooks('beforeInsert', table, row);
-      for (const k in row) if (sample[k] === undefined || sample[k] === null) sample[k] = row[k];
+      for (const k of Object.keys(row)) if (sample[k] === undefined || sample[k] === null) sample[k] = row[k];
     }
     return { keys: Object.keys(sample), sample };
   }

@@ -153,8 +153,8 @@ export class RedisDatabase extends IDatabase {
       const rows = await this._find(table, where);
       if (!rows.length) return 0;
       const ids = rows.map(r => this._rowId(r));
-      await this.client!.multi().del(ids.map(id => this._getKey(table, id))).sRem(this._idxKey(table), ids).exec();
-      return rows.length;
+      const [removed] = await this.client!.multi().del(ids.map(id => this._getKey(table, id))).sRem(this._idxKey(table), ids).exec();
+      return Number(removed); // rows a concurrent write already moved or deleted are not counted
     });
   }
 

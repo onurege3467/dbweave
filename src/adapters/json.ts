@@ -198,20 +198,29 @@ export class JsonDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     if (!dataArray.length) return 0;
     await this.prepareBulk(table, dataArray);
-    const stored: Record<string, any>[] = [];
+    let snapshots: Record<string, any>[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table);
       return this._queueRequest(() => {
-        for (const data of dataArray) {
-          const row = { _id: data._id ?? this._nextId(table), ...data };
-          this._seenId(table, row._id);
-          this.db[table].push(row);
-          stored.push(row);
-        }
-        return dataArray.length;
+        // Build every row (ids, clones) before touching the table: a non-cloneable row or
+        // id overflow throws here and leaves both the table and the id counter unchanged.
+        let max = this._maxId(table);
+        const rows = dataArray.map(data => {
+          let id = data._id;
+          if (id == null) {
+            id = max + 1;
+            if (!Number.isSafeInteger(id)) throw new Error(`JsonDB: next _id for "${table}" exceeds Number.MAX_SAFE_INTEGER`);
+          }
+          max = Math.max(max, JsonDatabase._num(id));
+          return structuredClone(Object.assign({ _id: id }, data, { _id: id })); // _id first, as in insert()
+        });
+        snapshots = rows.map(r => structuredClone(r)); // hook payloads, unaffected by later writes
+        this.db[table].push(...rows);
+        this.maxIds.set(table, max);
+        return rows.length;
       });
     });
-    await this.finishBulk(table, stored.map(r => structuredClone(r)));
+    await this.finishBulk(table, snapshots);
     return count;
   }
 
