@@ -156,6 +156,19 @@ await users.increment({ age: 1 }, { name: 'Ann' });
 // users.select({ age: { $like: '3%' } });  ← type error: $like is for strings
 ```
 
+### Redis secondary indexes
+
+Without an index, a Redis query that is not on `_id` loads every row of the table. List the fields you filter on and `$eq`, `$in` and plain-value lookups read only the matching ids:
+
+```ts
+import type { RedisDatabase } from 'dbweave';
+const db = createDatabase({ adapter: 'redis', config: { url, indexes: { users: ['email', 'role'] } } });
+await db.select('users', { role: { $in: ['admin', 'owner'] } }); // index lookup
+await (db as RedisDatabase).reindex('users'); // after adding an index for existing rows
+```
+
+Indexes are updated in the same `MULTI` as the row (and inside the increment Lua script). Values compare as strings, the same loose equality as queries; `null`, missing and object values are not indexed, so those lookups fall back to a scan.
+
 ### TOON helpers
 
 ```ts
