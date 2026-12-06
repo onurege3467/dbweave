@@ -9,6 +9,6 @@ const names = Object.keys(require(path.join(dist, 'index.js'))).filter(k => k !=
 fs.writeFileSync(path.join(dist, 'index.mjs'),
   `import cjs from './index.js';\nexport const { ${names.join(', ')} } = cjs;\nexport default cjs.default;\n`);
 fs.writeFileSync(path.join(dist, 'index.d.mts'),
-  // From ESM, a CommonJS module's default is its whole exports object, so name exports.default explicitly
-  `import cjs from './index.js';\nexport * from './index.js';\ndeclare const _default: typeof cjs.default;\nexport default _default;\n`);
+  // The CJS default export is createDatabase; naming it directly works under every moduleResolution
+  `export * from './index.js';\nexport { createDatabase as default } from './index.js';\n`);
 console.log(`esm: ${names.length} exports`);

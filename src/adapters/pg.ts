@@ -4,6 +4,9 @@ import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
 import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
+/** Quotes a Postgres identifier. */
+const qi = (id: string | undefined) => '"' + String(id).replace(/"/g, '""') + '"';
+
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
   private pool: Pool | null = null;
@@ -17,7 +20,7 @@ export class PostgreSQLDatabase extends IDatabase {
     this._connectionPromise = new Promise(async (resolve, reject) => {
       try {
         const tempPool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: 'postgres' });
-        try { await tempPool.query(`CREATE DATABASE "${config.database}"`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
+        try { await tempPool.query(`CREATE DATABASE ${qi(config.database)}`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
         await tempPool.end();
         this.pool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: config.database, max: config.poolSize || 10 });
         this._connected = true;
@@ -50,13 +53,19 @@ export class PostgreSQLDatabase extends IDatabase {
   /** Runs `fn` on one pooled client between BEGIN and COMMIT. */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
     const client = await (await this._connectionPromise).connect();
+    const tx = this.txView({ _connectionPromise: Promise.resolve(client) });
+    let res: R;
     try {
       await client.query('BEGIN');
-      const tx = this.txView({ _connectionPromise: Promise.resolve(client) });
-      return await this.runTx(tx, fn, () => client.query('COMMIT'), () => client.query('ROLLBACK').catch(() => {}));
+      res = await this.runTx(tx, fn, () => client.query('COMMIT'), () => {
+        this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
+        return client.query('ROLLBACK').catch(() => {});
+      });
     } finally {
       client.release();
     }
+    await this.afterCommit(tx);
+    return res;
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
@@ -66,8 +75,8 @@ export class PostgreSQLDatabase extends IDatabase {
     if (!missing) {
       const existing = await this.query(`SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = 'public'`, [table]);
       if (!existing.length) {
-        const defs = keys.filter(k => k !== '_id').map(k => `"${k}" ${this._getColumnType(data[k])}`);
-        await this.query(`CREATE TABLE IF NOT EXISTS "${table}" ("_id" SERIAL PRIMARY KEY${defs.length ? ', ' + defs.join(',') : ''})`);
+        const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} ${this._getColumnType(data[k])}`);
+        await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} ("_id" SERIAL PRIMARY KEY${defs.length ? ', ' + defs.join(',') : ''})`);
         this._schema.set(table, ['_id', ...keys]);
         return;
       }
@@ -75,7 +84,7 @@ export class PostgreSQLDatabase extends IDatabase {
       missing = this._schema.missing(table, keys)!;
     }
     for (const key of missing) {
-      await this.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${key}" ${this._getColumnType(data[key])}`);
+      await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN IF NOT EXISTS ${qi(key)} ${this._getColumnType(data[key])}`);
       this._schema.add(table, key);
     }
   }
@@ -85,7 +94,7 @@ export class PostgreSQLDatabase extends IDatabase {
     const id = await this._execute('insert', table, async () => {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
-      const sql = `INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING "_id"`;
+      const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING "_id"`;
       const res = await this.query(sql, Object.values(data).map(v => this._serializeValue(v)));
       return res[0]._id;
     });
@@ -98,9 +107,9 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const dataKeys = Object.keys(data);
-      const set = dataKeys.map((k, i) => `"${k}" = $${i + 1}`).join(",");
+      const set = dataKeys.map((k, i) => `${qi(k)} = $${i + 1}`).join(",");
       const { whereClause, values: whereValues } = this._buildWhereClause(where, dataKeys.length);
-      const sql = `UPDATE "${table}" SET ${set} ${whereClause}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const pool = await this._connectionPromise;
       const res = await pool.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...whereValues]);
       return res.rowCount ?? 0;
@@ -112,7 +121,7 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('delete', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
-      const sql = `DELETE FROM "${table}" ${whereClause}`;
+      const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const pool = await this._connectionPromise;
       const res = await pool.query(sql, values);
       return res.rowCount ?? 0;
@@ -123,7 +132,7 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('select', table, async () => {
       await this.ensureTable(table, { ...optionFields(options), ...sampleOf(where) });
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT ${sqlColumns(options, this._dialect)} FROM "${table}" ${whereClause}${sqlTail(options, this._dialect)}`, values);
+      const rows = await this.query(`SELECT ${sqlColumns(options, this._dialect)} FROM ${qi(table)} ${whereClause}${sqlTail(options, this._dialect)}`, values);
       return rows.map((r: any) => {
         const nr: any = {};
         for (const k in r) {
@@ -146,7 +155,7 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('count', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT COUNT(*) AS n FROM "${table}" ${whereClause}`, values);
+      const rows = await this.query(`SELECT COUNT(*) AS n FROM ${qi(table)} ${whereClause}`, values);
       return Number(rows[0].n);
     });
   }
@@ -182,7 +191,7 @@ export class PostgreSQLDatabase extends IDatabase {
       try {
         await client.query(inTx ? 'SAVEPOINT dbweave_bulk' : 'BEGIN');
         for (const { keys, rows: group } of groups) {
-          const cols = keys.map(k => `"${k}"`).join(',');
+          const cols = keys.map(k => `${qi(k)}`).join(',');
           // pg allows 65535 params per statement; rows with no columns go one by one (DEFAULT VALUES)
           const chunk = keys.length ? Math.floor(60000 / keys.length) : 1;
           for (let i = 0; i < group.length; i += chunk) {
@@ -190,10 +199,10 @@ export class PostgreSQLDatabase extends IDatabase {
             const values: any[] = [];
             const tuples = rows.map(r => `(${keys.map(k => { values.push(this._serializeValue(ownValue(r, k))); return `$${values.length}`; }).join(',')})`);
             const res = await client.query(keys.length
-              ? `INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`
-              : `INSERT INTO "${table}" DEFAULT VALUES RETURNING "_id"`, values);
+              ? `INSERT INTO ${qi(table)} (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`
+              : `INSERT INTO ${qi(table)} DEFAULT VALUES RETURNING "_id"`, values);
             // A trigger can skip rows; then ids cannot be paired with inputs, so fail and roll back
-            if (res.rows.length !== rows.length) throw new Error(`bulkInsert into "${table}": ${rows.length} rows sent, ${res.rows.length} inserted`);
+            if (res.rows.length !== rows.length) throw new Error(`bulkInsert into ${qi(table)}: ${rows.length} rows sent, ${res.rows.length} inserted`);
             res.rows.forEach((r: any, j: number) => inserted.push({ ...rows[j], _id: r._id }));
           }
         }
@@ -214,9 +223,9 @@ export class PostgreSQLDatabase extends IDatabase {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const incKeys = Object.keys(incs);
-      const set = incKeys.map((f, i) => `"${f}" = "${f}" + $${i + 1}`).join(',');
+      const set = incKeys.map((f, i) => `${qi(f)} = ${qi(f)} + $${i + 1}`).join(',');
       const { whereClause, values } = this._buildWhereClause(where, incKeys.length);
-      const sql = `UPDATE "${table}" SET ${set} ${whereClause}`;
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const pool = await this._connectionPromise;
       const res = await pool.query(sql, [...Object.values(incs), ...values]);
       return res.rowCount ?? 0;
@@ -241,11 +250,16 @@ export class PostgreSQLDatabase extends IDatabase {
   }
 
   private _serializeValue(v: any): any {
+    if (v === undefined) return null;
     if (v instanceof Date) return v.toISOString();
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v), like: 'ILIKE', noLimit: 'ALL' };
+  // num: decimal text (as in memory) read as numeric, anything else NULL; numeric avoids double overflow
+  private readonly _dialect: SqlDialect = {
+    id: qi, param: n => `$${n}`, value: v => this._serializeValue(v), like: 'ILIKE', noLimit: 'ALL',
+    num: c => `(CASE WHEN ${c}::text ~ '^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' THEN ${c}::text::numeric END)`,
+  };
 
   private _buildWhereClause(where: Record<string, any> | null, offset: number = 0): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect, offset);

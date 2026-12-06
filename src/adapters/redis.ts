@@ -3,6 +3,9 @@ import { createClient, RedisClientType } from 'redis';
 import { RedisConfig } from '../core/types';
 import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
+/** Key segment for a table or field name: no raw ':' (simple names stay as they are). */
+const enc = (name: string) => encodeURIComponent(name);
+
 export class RedisDatabase extends IDatabase {
   private config: RedisConfig;
   private client: RedisClientType | null = null;
@@ -48,6 +51,33 @@ export class RedisDatabase extends IDatabase {
 
   /** ARGV: increments, row id, then one index-key prefix per indexed field being incremented. */
   private static readonly INCR_LUA = `
+    -- A value's index form, as JavaScript's String(v) writes it (numbers: shortest round-trip digits)
+    local function jsnum(x)
+      if x ~= x then return 'NaN' end
+      if x == math.huge then return 'Infinity' elseif x == -math.huge then return '-Infinity' end
+      if x == 0 then return '0' end
+      local s
+      for p = 0, 16 do s = string.format('%.' .. p .. 'e', x); if tonumber(s) == x then break end end
+      local sign, int, frac, exp = string.match(s, '^(-?)(%d)%.?(%d*)e([-+]%d+)$')
+      local digits = string.gsub(int .. frac, '0+$', '')
+      if digits == '' then digits = '0' end
+      local e, n = tonumber(exp), #digits
+      if e >= 21 or e <= -7 then
+        local m = string.sub(digits, 1, 1)
+        if n > 1 then m = m .. '.' .. string.sub(digits, 2) end
+        return sign .. m .. 'e' .. (e >= 0 and '+' or '-') .. math.abs(e)
+      elseif e >= n - 1 then return sign .. digits .. string.rep('0', e - n + 1)
+      elseif e >= 0 then return sign .. string.sub(digits, 1, e + 1) .. '.' .. string.sub(digits, e + 2)
+      else return sign .. '0.' .. string.rep('0', -e - 1) .. digits end
+    end
+    -- nil for values whose form Lua cannot reproduce (tables) or that are not indexed (null)
+    local function ixform(v)
+      local t = type(v)
+      if t == 'number' then return jsnum(v) end
+      if t == 'string' then return v end
+      if t == 'boolean' then return tostring(v) end
+      return nil
+    end
     local val = redis.call('get', KEYS[1])
     if not val then return 0 end
     local data = cjson.decode(val)
@@ -57,37 +87,88 @@ export class RedisDatabase extends IDatabase {
       local old = data[k]
       data[k] = (tonumber(old) or 0) + v
       if idx[k] then
-        if old ~= nil and type(old) ~= 'table' then redis.call('srem', idx[k] .. tostring(old), ARGV[2]) end
-        redis.call('sadd', idx[k] .. tostring(data[k]), ARGV[2])
+        local f = ixform(old)
+        if f then redis.call('srem', idx[k] .. f, ARGV[2]) end -- a table's old entry stays: extra candidates are filtered on read
       end
     end
-    redis.call('set', KEYS[1], cjson.encode(data))
+    local enc = cjson.encode(data)
+    -- index the value as stored (cjson may round it), which is what readers will see
+    local stored = cjson.decode(enc)
+    for k, p in pairs(idx) do redis.call('sadd', p .. ixform(stored[k]), ARGV[2]) end
+    redis.call('set', KEYS[1], enc)
     return 1`;
 
+  /** Removes ARGV[1] from index set KEYS[2] unless row KEYS[1] still has value ARGV[2] in field ARGV[3]. */
+  private static readonly STALE_LUA = `
+    -- A value's index form, as JavaScript's String(v) writes it (numbers: shortest round-trip digits)
+    local function jsnum(x)
+      if x ~= x then return 'NaN' end
+      if x == math.huge then return 'Infinity' elseif x == -math.huge then return '-Infinity' end
+      if x == 0 then return '0' end
+      local s
+      for p = 0, 16 do s = string.format('%.' .. p .. 'e', x); if tonumber(s) == x then break end end
+      local sign, int, frac, exp = string.match(s, '^(-?)(%d)%.?(%d*)e([-+]%d+)$')
+      local digits = string.gsub(int .. frac, '0+$', '')
+      if digits == '' then digits = '0' end
+      local e, n = tonumber(exp), #digits
+      if e >= 21 or e <= -7 then
+        local m = string.sub(digits, 1, 1)
+        if n > 1 then m = m .. '.' .. string.sub(digits, 2) end
+        return sign .. m .. 'e' .. (e >= 0 and '+' or '-') .. math.abs(e)
+      elseif e >= n - 1 then return sign .. digits .. string.rep('0', e - n + 1)
+      elseif e >= 0 then return sign .. string.sub(digits, 1, e + 1) .. '.' .. string.sub(digits, e + 2)
+      else return sign .. '0.' .. string.rep('0', -e - 1) .. digits end
+    end
+    -- nil for values whose form Lua cannot reproduce (tables) or that are not indexed (null)
+    local function ixform(v)
+      local t = type(v)
+      if t == 'number' then return jsnum(v) end
+      if t == 'string' then return v end
+      if t == 'boolean' then return tostring(v) end
+      return nil
+    end
+    local val = redis.call('get', KEYS[1])
+    if val then
+      local f = cjson.decode(val)[ARGV[3]]
+      if type(f) == 'table' then return 0 end
+      if ixform(f) == ARGV[2] then return 0 end
+    end
+    return redis.call('srem', KEYS[2], ARGV[1])`;
+
   // Rows and indexes live in separate namespaces so no table name can collide with an index.
-  private _getKey(table: string, id: string): string { return `${this.keyPrefix}r:${table}:${id}`; }
+  // Table and field names are encoded (no raw ':'), so "a" + "b:c" and "a:b" + "c" stay distinct.
+  private _getKey(table: string, id: string): string { return `${this.keyPrefix}r:${enc(table)}:${id}`; }
   /** Set of row ids per table: replaces KEYS scans (O(all keys), blocks Redis). */
-  private _idxKey(table: string): string { return `${this.keyPrefix}i:${table}`; }
+  private _idxKey(table: string): string { return `${this.keyPrefix}i:${enc(table)}`; }
   /** Set of row ids whose `field` has a given value; the value is appended (see _ixVal). */
-  private _ixPrefix(table: string, field: string): string { return `${this.keyPrefix}x:${table}:${field}:`; }
-  /** Index form of a value, matching the loose (string) equality of queries; null = not indexed. */
+  private _ixPrefix(table: string, field: string): string { return `${this.keyPrefix}x:${enc(table)}:${enc(field)}:`; }
+  /**
+   * Index form of a value: String(v), the same loose equality queries use (arrays and objects
+   * included), Dates as ISO text; null = not indexed.
+   */
   private _ixVal(v: any): string | null {
     if (v instanceof Date) return v.toISOString();
-    return v == null || typeof v === 'object' ? null : String(v);
+    return v == null ? null : String(v);
+  }
+  /** Indexed fields of a table (own config entries only: a table named `constructor` has none). */
+  private _ixFields(table: string): string[] {
+    return Object.prototype.hasOwnProperty.call(this.indexes, table) ? this.indexes[table] : [];
   }
   /** Queues index writes for one row onto a MULTI. */
   private _ixWrite(m: any, table: string, row: any, id: string, op: 'sAdd' | 'sRem'): void {
-    for (const f of this.indexes[table] || []) {
+    for (const f of this._ixFields(table)) {
       const v = this._ixVal(row[f]);
       if (v !== null) m[op](this._ixPrefix(table, f) + v, id);
     }
   }
   /** Candidate ids from a secondary index for a plain / `$eq` / `$in` condition, or null when none applies. */
   private async _ixLookup(table: string, where: Record<string, any>): Promise<string[] | null> {
-    for (const f of this.indexes[table] || []) {
+    for (const f of this._ixFields(table)) {
+      if (!Object.prototype.hasOwnProperty.call(where, f)) continue; // only own conditions
       const c = where[f];
+      if (c === undefined) continue;
       let vals: any[];
-      if (c !== null && typeof c === 'object' && !(c instanceof Date)) {
+      if (c !== null && typeof c === 'object' && !(c instanceof Date) && !Array.isArray(c)) {
         if ('$eq' in c) vals = [c.$eq];
         else if (Array.isArray(c.$in)) vals = c.$in;
         else continue;
@@ -243,7 +324,7 @@ export class RedisDatabase extends IDatabase {
       }
       const arg = JSON.stringify(incs);
       const ix: Record<string, string> = {};
-      for (const f of this.indexes[table] || []) if (f in incs) ix[f] = this._ixPrefix(table, f);
+      for (const f of this._ixFields(table)) if (Object.prototype.hasOwnProperty.call(incs, f)) ix[f] = this._ixPrefix(table, f);
       const ixArg = JSON.stringify(ix);
       await Promise.all(rows.map(r => {
         const id = this._rowId(r);
@@ -266,18 +347,30 @@ export class RedisDatabase extends IDatabase {
 
   /** Rebuilds a table's secondary indexes, e.g. after adding one to the config for existing rows. */
   async reindex(table: string): Promise<number> {
+    // Adds missing entries first, then removes stale ones after re-checking each row, so the index
+    // never misses a row while this runs, and a concurrent write's fresh entry is never removed.
     return this._execute('reindex', table, async () => {
-      for (const f of this.indexes[table] || []) {
-        const stale: string[] = [];
-        for await (const k of this.client!.scanIterator({ MATCH: this._ixPrefix(table, f).replace(/[*?[\]\\]/g, '\\$&') + '*', COUNT: 500 })) {
-          stale.push(...(Array.isArray(k) ? k : [k]));
-        }
-        if (stale.length) await this.client!.del(stale);
-      }
       const rows = await this._load(table, await this.client!.sMembers(this._idxKey(table)), {});
       const m = this.client!.multi();
       for (const r of rows) this._ixWrite(m, table, r, this._rowId(r), 'sAdd');
       await m.exec();
+      for (const f of this._ixFields(table)) {
+        const prefix = this._ixPrefix(table, f);
+        const want = new Map<string, Set<string>>();
+        for (const r of rows) {
+          const v = this._ixVal(r[f]);
+          if (v !== null) (want.get(v) ?? want.set(v, new Set()).get(v)!).add(this._rowId(r));
+        }
+        for await (const batch of this.client!.scanIterator({ MATCH: prefix.replace(/[*?[\]\\]/g, '\\$&') + '*', COUNT: 500 })) {
+          for (const key of Array.isArray(batch) ? batch : [batch]) {
+            const v = key.slice(prefix.length), keep = want.get(v);
+            for (const id of await this.client!.sMembers(key)) {
+              if (keep?.has(id)) continue;
+              await this.client!.eval(RedisDatabase.STALE_LUA, { keys: [this._getKey(table, id), key], arguments: [id, v, f] });
+            }
+          }
+        }
+      }
       return rows.length;
     });
   }

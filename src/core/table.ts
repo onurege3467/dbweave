@@ -29,6 +29,9 @@ export interface TypedSelectOptions<T> {
 /** Fields whose type is numeric (for increment/decrement). */
 export type NumericKeys<T> = { [K in Key<T>]-?: NonNullable<T[K]> extends number ? K : never }[Key<T>];
 
+/** Increment / decrement payload: numeric fields only; `never` when the row has none, so nothing is accepted. */
+export type NumericPatch<T> = [NumericKeys<T>] extends [never] ? never : { [K in NumericKeys<T>]?: number };
+
 /** Insert payload: `_id` becomes optional (the adapter generates it). */
 export type InsertOf<T> = Omit<T, '_id'> & Partial<Pick<T, Extract<keyof T, '_id'>>>;
 
@@ -42,13 +45,16 @@ export class Table<T extends object> {
   constructor(private readonly db: IDatabase, readonly name: string) {}
 
   select<K extends Key<T>>(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T> & { fields: K[] }): Promise<Pick<T, K>[]>;
-  select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<T[]>;
+  select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T> & { fields?: undefined }): Promise<T[]>;
+  /** Options that may or may not project: any field can be absent. */
+  select(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T>): Promise<Partial<T>[]>;
   select(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<any[]> {
     return this.db.select(this.name, where as any, options as any);
   }
 
   selectOne<K extends Key<T>>(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T> & { fields: K[] }): Promise<Pick<T, K> | null>;
-  selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<T | null>;
+  selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T> & { fields?: undefined }): Promise<T | null>;
+  selectOne(where: WhereOf<T> | null | undefined, options: TypedSelectOptions<T>): Promise<Partial<T> | null>;
   selectOne(where?: WhereOf<T> | null, options?: TypedSelectOptions<T>): Promise<any> {
     return this.db.selectOne(this.name, where as any, options as any);
   }
@@ -73,11 +79,11 @@ export class Table<T extends object> {
     return this.db.delete(this.name, where as any);
   }
 
-  increment(fields: { [K in NumericKeys<T>]?: number }, where: WhereOf<T>): Promise<number> {
+  increment(fields: NumericPatch<T>, where: WhereOf<T>): Promise<number> {
     return this.db.increment(this.name, fields as any, where as any);
   }
 
-  decrement(fields: { [K in NumericKeys<T>]?: number }, where: WhereOf<T>): Promise<number> {
+  decrement(fields: NumericPatch<T>, where: WhereOf<T>): Promise<number> {
     return this.db.decrement(this.name, fields as any, where as any);
   }
 

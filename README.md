@@ -187,10 +187,11 @@ Everything done through `tx` commits together; if the callback throws, all of it
 
 | Adapter | How |
 | --- | --- |
-| PostgreSQL, MySQL | one pooled connection between `BEGIN` and `COMMIT`. MySQL commits implicitly on DDL, so create tables before a transaction that would create them. |
+| PostgreSQL, MySQL | one pooled connection between `BEGIN` and `COMMIT`. On MySQL, tables and columns a transaction needs are created on a separate connection (MySQL DDL would commit the transaction), so they remain after a rollback. Adding a column to a table the same transaction already used is refused after a few seconds: write a row with that column first. |
 | SQLite | `BEGIN IMMEDIATE` on the single connection |
 | MongoDB | a session transaction; needs a replica set or sharded cluster |
-| JSON, TOON, ZPack | snapshot / restore of the data; nothing is written to disk before commit |
+| JSON, TOON | snapshot / restore in memory; nothing uncommitted is saved, even on exit |
+| ZPack | writes go to the file behind a synced undo marker; a rollback, or the next open after a crash, cuts them off. `vacuum` is refused inside a transaction. |
 | Redis | not supported (Redis cannot roll back); throws. Single operations are already atomic. |
 
 On SQLite, JSON, TOON and ZPack other operations wait until the transaction ends, so inside the callback use `tx`, never `db`: an operation on `db` there would wait for the transaction it is part of.
@@ -206,7 +207,7 @@ await db.select('users', { role: { $in: ['admin', 'owner'] } }); // index lookup
 await (db as RedisDatabase).reindex('users'); // after adding an index for existing rows
 ```
 
-Indexes are updated in the same `MULTI` as the row (and inside the increment Lua script). Values compare as strings, the same loose equality as queries; `null`, missing and object values are not indexed, so those lookups fall back to a scan.
+Indexes are updated in the same `MULTI` as the row (and inside the increment Lua script). Values are indexed by their string form (`String(v)`, Dates as ISO text), the same loose equality queries use, so arrays and objects are found too; `null` and missing values are not indexed, so those lookups fall back to a scan. `reindex` never leaves the index incomplete while it runs.
 
 ### TOON helpers
 

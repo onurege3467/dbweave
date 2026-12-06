@@ -1,7 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { MongoClient, Db, ObjectId, ClientSession } from "mongodb";
 import { MongoDBConfig } from '../core/types';
-import { toMongo, sortKeys, SelectOptions } from '../core/query';
+import { toMongo, sortKeys, fieldList, SelectOptions } from '../core/query';
 
 export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
@@ -64,6 +64,7 @@ export class MongoDBDatabase extends IDatabase {
   async select<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T[]> {
     const formattedWhere = this._formatQuery(where);
     const findOptions = this._findOptions(options);
+    if (findOptions.limit === 0) return []; // MongoDB reads limit 0 as "no limit"
     return this._execute(async () => {
       const docs = await this.db!.collection(collection).find(formattedWhere, { ...findOptions, session: this._session }).toArray();
       return docs.map(doc => this._serialize(doc)) as T[];
@@ -92,9 +93,10 @@ export class MongoDBDatabase extends IDatabase {
     }
     if (options.limit !== undefined) out.limit = options.limit;
     if (options.offset) out.skip = options.offset;
-    if (options.fields) {
-      out.projection = Object.fromEntries(options.fields.map(f => [f, 1]));
-      if (!options.fields.includes('_id')) out.projection._id = 0;
+    const fields = fieldList(options);
+    if (fields) {
+      out.projection = Object.fromEntries(fields.map(f => [f, 1]));
+      if (!fields.includes('_id')) out.projection._id = 0;
     }
     return out;
   }
@@ -134,12 +136,16 @@ export class MongoDBDatabase extends IDatabase {
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
     await this._ready;
     const session = this.client.startSession();
+    const tx = this.txView({ _session: session });
+    let res: R;
     try {
       session.startTransaction();
-      return await this.runTx(this.txView({ _session: session }), fn, () => session.commitTransaction(), () => session.abortTransaction().catch(() => {}));
+      res = await this.runTx(tx, fn, () => session.commitTransaction(), () => session.abortTransaction().catch(() => {}));
     } finally {
       await session.endSession();
     }
+    await this.afterCommit(tx);
+    return res;
   }
 
   async close(): Promise<void> {

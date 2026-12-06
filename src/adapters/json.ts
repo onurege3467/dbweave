@@ -18,6 +18,8 @@ export class JsonDatabase extends IDatabase {
   private pretty: boolean;
   /** Set while a transaction runs: uncommitted data is never saved. */
   private txActive = false;
+  /** The committed data while a transaction runs. */
+  private txSnap: Record<string, any[]> | null = null;
 
   constructor(config: JsonConfig) {
     super();
@@ -77,11 +79,13 @@ export class JsonDatabase extends IDatabase {
     return next;
   }
 
-  private _serialize(): string {
-    return this.pretty ? JSON.stringify(this.db, null, 2) : JSON.stringify(this.db);
+  private _serialize(data: Record<string, any[]> = this.db): string {
+    return this.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
   }
 
   private _queueRequest<T>(operation: () => T): Promise<T> {
+    // A call that passed the gate just before a transaction opened must not write into it
+    if (this.txActive && this._txHooks === null) return this._gate().then(() => this._queueRequest(operation));
     return new Promise((resolve, reject) => {
       this.writeQueue.push({ operation, resolve, reject });
       this._processQueue();
@@ -116,33 +120,48 @@ export class JsonDatabase extends IDatabase {
   }
 
   private flushSync(): void {
-    if (this.isDirty) { try { writeFileSync(this.filePath, this._serialize()); this.isDirty = false; } catch (error) { } }
+    // During a transaction only the committed snapshot may reach disk
+    const live = !this.txSnap && this.isDirty;
+    const data = this.txSnap ?? (live ? this.db : null);
+    if (data) { try { writeFileSync(this.filePath, this._serialize(data)); if (live) this.isDirty = false; } catch (error) { } }
   }
 
   /**
    * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
-   * and nothing is saved to disk before it commits. Use `tx` inside, never `db`.
+   * and nothing uncommitted reaches disk (an exit during it writes the last committed state).
+   * Use `tx` inside, never `db`.
    */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
-    return this.exclusive('initPromise', async open => {
+    let tx!: this;
+    const res = await this.exclusive('initPromise', async open => {
       const snap = structuredClone(this.db);
       const ids = new Map(this.maxIds);
+      this.txSnap = snap;
       this.txActive = true;
       try {
-        return await this.runTx(this.txView({ initPromise: open }), fn, async () => {}, async () => {
+        tx = this.txView({ initPromise: open });
+        return await this.runTx(tx, fn, async () => {}, async () => {
           this.db = snap;
           this.maxIds = ids;
           this.isDirty = true;
         });
       } finally {
         this.txActive = false;
+        this.txSnap = null;
         if (this.isDirty) this._scheduleSave();
       }
     });
+    await this.afterCommit(tx);
+    return res;
   }
 
-  async ensureTable(table: string): Promise<void> {
-    await this.initPromise;
+  /** Waits until no transaction other than the caller's own is open. */
+  private async _gate(): Promise<void> {
+    do await this.initPromise; while (this.txActive && this._txHooks === null);
+  }
+
+    async ensureTable(table: string): Promise<void> {
+    await this._gate();
     if (!this.db[table]) { return this._queueRequest(() => { this.db[table] = []; }); }
   }
 
@@ -192,7 +211,7 @@ export class JsonDatabase extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.initPromise;
+      await this._gate();
       const rows = (this.db[table] || []).filter(matcher(where));
       return structuredClone(applyOptions(rows, options)) as T[];
     });
@@ -201,7 +220,7 @@ export class JsonDatabase extends IDatabase {
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     return this._execute('selectOne', table, async () => {
-      await this.initPromise;
+      await this._gate();
       const rows = this.db[table] || [];
       const m = matcher(where);
       const row = options ? applyOptions(rows.filter(m), { ...options, limit: 1 })[0] : rows.find(m);
@@ -210,7 +229,7 @@ export class JsonDatabase extends IDatabase {
   }
 
   async count(table: string, where: Record<string, any> | null = null): Promise<number> {
-    await this.initPromise;
+    await this._gate();
     return (this.db[table] || []).filter(matcher(where)).length;
   }
 

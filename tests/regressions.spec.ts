@@ -2,7 +2,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { createDatabase } from '../src';
+import { createDatabase, ZPackDatabase } from '../src';
 dotenv.config({ path: process.env.DOTENV_PATH || '.env' });
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dbweave-reg-'));
@@ -312,6 +312,65 @@ describe('Review round 5', () => {
     expect((await db.select(t)).map((r: any) => r.name)).toEqual(['seed']);
     await db.query(`DROP TABLE "${t}"`);
     await db.query(`DROP FUNCTION ${t}_skip()`);
+    await db.close();
+  });
+});
+
+describe('Review round 6: transactions', () => {
+  it('ZPack: a crash inside a transaction is rolled back on the next open', async () => {
+    const file = path.join(tmp, 'crash.zpack');
+    const a = new ZPackDatabase(file, { autoFlush: true });
+    await a.open();
+    await a.insert({ t: 'u', _id: '1', v: 'committed' });
+    await a.begin();
+    await a.insert({ t: 'u', _id: '2', v: 'uncommitted' }); // autoFlush also writes a footer listing it
+    expect(fs.existsSync(file + '.tx')).toBe(true);
+    await (a as any).fd.close(); // "crash": no commit, no rollback, no close
+    const b = new ZPackDatabase(file, { autoFlush: true });
+    await b.open();
+    const docs = await Promise.all(b.keys().map(k => b.get(k)));
+    expect(docs.map(d => d!.v)).toEqual(['committed']);
+    expect(fs.existsSync(file + '.tx')).toBe(false);
+    await b.close();
+  });
+
+  it('JSON: a write that passed the gate just before a transaction is not rolled back with it', async () => {
+    for (let ticks = 0; ticks < 6; ticks++) {
+      const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, `race${ticks}.json`) } });
+      await db.insert('t', { v: 'seed' });
+      const early = db.insert('t', { v: 'early' });
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+      const tx = db.transaction(async t => { await t.insert('t', { v: 'tx' }); throw new Error('rollback'); }).catch(() => {});
+      await Promise.all([early, tx]);
+      expect((await db.select('t', {}, { orderBy: '_id' })).map((r: any) => r.v)).toEqual(['seed', 'early']);
+      await db.close();
+    }
+  });
+
+  it('JSON: an exit during a transaction writes only the committed data', async () => {
+    const file = path.join(tmp, 'exit.json');
+    const db = createDatabase({ adapter: 'json', config: { path: file } });
+    await db.insert('t', { v: 'committed' });
+    await db.transaction(async tx => {
+      await tx.insert('t', { v: 'uncommitted' });
+      (db as any).flushSync(); // what process.on('exit') runs
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).t.map((r: any) => r.v)).toEqual(['committed']);
+    });
+    await db.close();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).t.map((r: any) => r.v)).toEqual(['committed', 'uncommitted']);
+  });
+
+  it('CacheWrapper: clears written tables even when an after* hook fails, nested writes included', async () => {
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'cache.json'), cache: { type: 'memory' } } as any });
+    await db.insert('t', { v: 1 });
+    expect(await db.count('t')).toBe(1);
+    await db.select('t'); // warm the cache
+    db.on('afterInsert', (_t, d) => { if (d.v === 'boom') throw new Error('hook failed'); });
+    await expect(db.transaction(async tx => { await tx.insert('t', { v: 'boom' }); })).rejects.toThrow('hook failed');
+    expect((await db.select('t')).length).toBe(2); // committed, and the cache shows it
+    await db.select('t');
+    await db.transaction(async tx => { await tx.transaction(async inner => { await inner.insert('t', { v: 3 }); }); });
+    expect((await db.select('t')).length).toBe(3);
     await db.close();
   });
 });

@@ -10,7 +10,11 @@ export type Where = Record<string, any> | null | undefined;
 export const OPERATORS = ['$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin', '$like', '$exists'] as const;
 export type Operator = typeof OPERATORS[number];
 
-export interface Cond { field: string; op: Operator; value: any }
+export interface Cond {
+  field: string; op: Operator; value: any;
+  /** Compiled $like pattern (in-memory). */
+  like?: (s: string) => boolean;
+}
 export type QueryNode = Cond | { and: QueryNode[] } | { or: QueryNode[] };
 
 const isOpObject = (v: any): v is Record<string, any> =>
@@ -25,7 +29,9 @@ function condsFor(field: string, value: any): Cond[] {
     const v = value[op];
     if ((op === '$in' || op === '$nin') && !Array.isArray(v)) throw new Error(`${op} on "${field}" needs an array`);
     if (op === '$like' && typeof v !== 'string') throw new Error(`$like on "${field}" needs a string`);
-    out.push({ field, op: op as Operator, value: op === '$exists' ? !!v : v });
+    const c: Cond = { field, op: op as Operator, value: op === '$exists' ? !!v : v };
+    if (op === '$like') c.like = likeMatcher(v);
+    out.push(c);
   }
   return out;
 }
@@ -66,7 +72,8 @@ export function fieldsOf(where: Where): string[] {
 
 /** A plain { field: sampleValue } object for schema preparation (types come from operands). */
 export function sampleOf(where: Where): Record<string, any> {
-  const out: Record<string, any> = {};
+  // null prototype: a field named e.g. `constructor` must not look already sampled
+  const out: Record<string, any> = Object.create(null);
   const walk = (n: QueryNode) => {
     if ('and' in n) return n.and.forEach(walk);
     if ('or' in n) return n.or.forEach(walk);
@@ -81,7 +88,7 @@ export function sampleOf(where: Where): Record<string, any> {
 
 /** A where that is exactly { field: scalar } (fast paths such as direct key lookups). */
 export function plainEq(where: Where, field: string): any {
-  if (!where) return undefined;
+  if (!where || !Object.prototype.hasOwnProperty.call(where, field)) return undefined;
   const v = where[field];
   return v !== null && typeof v === 'object' && !(v instanceof Date) ? undefined : v;
 }
@@ -90,18 +97,28 @@ export function plainEq(where: Where, field: string): any {
 
 /** Loose equality kept from earlier versions: 1 and "1" are equal; null matches null/missing. */
 function looseEq(a: any, b: any): boolean {
-  if (b === null) return a == null;
+  if (b === null || a == null) return a == null && b == null; // null only ever equals null (as in SQL), never the text 'null'
   if (b instanceof Date) b = b.toISOString();
   if (a instanceof Date) a = a.toISOString();
   return String(a) === String(b);
+}
+
+/** Decimal number syntax accepted in text values (same pattern as the SQL dialects use). */
+export const NUMERIC_TEXT = /^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$/;
+
+/** A value as a number: numbers and decimal text only (not '', hex, booleans); otherwise null. */
+export function toNum(v: any): number | null {
+  if (typeof v === 'number') return Number.isNaN(v) ? null : v;
+  if (typeof v === 'string' && NUMERIC_TEXT.test(v)) return Number(v);
+  return null;
 }
 
 /** Orders a stored value against an operand: numerically for numbers, as text otherwise. */
 function cmp(a: any, b: any): number | null {
   if (a == null) return null;
   if (typeof b === 'number') {
-    const n = typeof a === 'number' ? a : Number(a);
-    return Number.isNaN(n) ? null : n - b;
+    const n = toNum(a);
+    return n === null || Number.isNaN(b) ? null : n - b;
   }
   if (b instanceof Date) {
     const t = new Date(a).getTime();
@@ -111,10 +128,31 @@ function cmp(a: any, b: any): number | null {
   return x < y ? -1 : x > y ? 1 : 0;
 }
 
+/** LIKE pattern as a regex source for MongoDB (runs on the server). Runs of % collapse into one .* */
 export function likeToRegExp(pattern: string): RegExp {
   let src = '';
-  for (const ch of pattern) src += ch === '%' ? '.*' : ch === '_' ? '.' : ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const ch of pattern.replace(/%+/g, '%')) src += ch === '%' ? '.*' : ch === '_' ? '.' : ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`^${src}$`, 'is');
+}
+
+/**
+ * Case-insensitive LIKE without regex backtracking: greedy wildcard matching that only ever
+ * resumes from the last %, so it is O(text × pattern) worst case. `_` is one code point.
+ */
+export function likeMatcher(pattern: string): (s: string) => boolean {
+  const p = Array.from(pattern.toLowerCase().replace(/%+/g, '%'));
+  return (text: string) => {
+    const s = Array.from(text.toLowerCase());
+    let i = 0, j = 0, star = -1, mark = 0;
+    while (i < s.length) {
+      if (j < p.length && p[j] !== '%' && (p[j] === '_' || p[j] === s[i])) { i++; j++; }
+      else if (j < p.length && p[j] === '%') { star = j++; mark = i; }
+      else if (star >= 0) { j = star + 1; i = ++mark; }
+      else return false;
+    }
+    while (j < p.length && p[j] === '%') j++;
+    return j === p.length;
+  };
 }
 
 function test(row: any, c: Cond): boolean {
@@ -125,7 +163,7 @@ function test(row: any, c: Cond): boolean {
     case '$in': return c.value.some((x: any) => looseEq(v, x));
     case '$nin': return !c.value.some((x: any) => looseEq(v, x));
     case '$exists': return (v != null) === c.value;
-    case '$like': return v != null && likeToRegExp(c.value).test(String(v));
+    case '$like': return v != null && (c.like ?? likeMatcher(c.value))(String(v));
     default: {
       const d = cmp(v, c.value);
       if (d === null) return false;
@@ -156,7 +194,7 @@ export interface SqlDialect {
   param(n: number): string;
   /** Converts a JS value into a bind value. */
   value(v: any): any;
-  /** Expression reading a column as a number (columns may be TEXT). Default: the column itself. */
+  /** Expression reading a column as a number, NULL when it is not one (columns may be TEXT). */
   num?(col: string): string;
   /** Case-insensitive LIKE operator. Default: LIKE. */
   like?: string;
@@ -180,8 +218,13 @@ export function toSql(where: Where, d: SqlDialect, offset = 0): { clause: string
     switch (c.op) {
       case '$eq': return c.value === null ? `${col} IS NULL` : `${col} = ${p(c.value)}`;
       case '$ne': return c.value === null ? `${col} IS NOT NULL` : `(${col} IS NULL OR ${col} <> ${p(c.value)})`;
-      case '$in': return c.value.length ? `${col} IN (${c.value.map(p).join(', ')})` : '1 = 0';
-      case '$nin': return c.value.length ? `(${col} IS NULL OR ${col} NOT IN (${c.value.map(p).join(', ')}))` : '1 = 1';
+      case '$in': case '$nin': {
+        // null is a separate IS [NOT] NULL test: IN (NULL) never matches in SQL
+        const vals = c.value.filter((v: any) => v != null), hasNull = vals.length < c.value.length;
+        const list = vals.length ? `${col} ${c.op === '$in' ? 'IN' : 'NOT IN'} (${vals.map(p).join(', ')})` : '';
+        if (c.op === '$in') return hasNull ? (list ? `(${col} IS NULL OR ${list})` : `${col} IS NULL`) : list || '1 = 0';
+        return hasNull ? (list ? `(${col} IS NOT NULL AND ${list})` : `${col} IS NOT NULL`) : list ? `(${col} IS NULL OR ${list})` : '1 = 1';
+      }
       case '$exists': return `${col} IS ${c.value ? 'NOT ' : ''}NULL`;
       case '$like': return `${col} ${d.like ?? 'LIKE'} ${p(c.value)}`;
       default: {
@@ -207,7 +250,8 @@ export function toMongo(where: Where, id: (v: any) => any = v => v): Record<stri
   const val = (c: Cond, v: any) => (c.field === '_id' ? id(v) : v);
   const cond = (c: Cond): Record<string, any> => {
     switch (c.op) {
-      case '$eq': return { [c.field]: val(c, c.value) };
+      // explicit $eq: an object operand stays a value instead of becoming query syntax
+      case '$eq': return { [c.field]: { $eq: val(c, c.value) } };
       case '$in': case '$nin': return { [c.field]: { [c.op]: c.value.map((v: any) => val(c, v)) } };
       case '$exists': return { [c.field]: c.value ? { $ne: null } : { $eq: null } };
       case '$like': return { [c.field]: { $regex: likeToRegExp(c.value).source, $options: 'is' } };
@@ -253,13 +297,25 @@ export function sortKeys(opts?: SelectOptions): [string, SortDirection][] {
   });
 }
 
-/** Numeric when both sides look numeric, text otherwise; null/missing sort last. */
+/**
+ * A total order: numbers (and numeric text) first, compared numerically, then everything else as text;
+ * null/missing last. Classifying each value on its own keeps mixed comparisons transitive.
+ */
 function sortCmp(a: any, b: any): number {
   if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
-  const x = typeof a === 'number' ? a : Number(a), y = typeof b === 'number' ? b : Number(b);
-  if (!Number.isNaN(x) && !Number.isNaN(y) && String(a).trim() !== '' && String(b).trim() !== '') return x - y;
+  const x = toNum(a), y = toNum(b);
+  if (x !== null && y !== null) return x - y;
+  if (x !== null || y !== null) return x !== null ? -1 : 1;
   const s = String(a), t = String(b);
   return s < t ? -1 : s > t ? 1 : 0;
+}
+
+/** Validated `fields` option: a non-empty list of names, or undefined when omitted. */
+export function fieldList(opts?: SelectOptions): string[] | undefined {
+  const f = opts?.fields;
+  if (f === undefined) return undefined;
+  if (!Array.isArray(f) || !f.length || f.some(x => typeof x !== 'string' || !x)) throw new Error('fields must be a non-empty array of field names');
+  return f;
 }
 
 /** Sort, page and project rows in memory (for adapters without a query engine). */
@@ -279,8 +335,8 @@ export function applyOptions<T = any>(rows: T[], opts?: SelectOptions): T[] {
     });
   }
   if (offset || limit !== undefined) out = out.slice(offset, limit === undefined ? undefined : offset + limit);
-  if (opts.fields) {
-    const fields = opts.fields;
+  const fields = fieldList(opts);
+  if (fields) {
     out = out.map((r: any) => { const p: any = {}; for (const f of fields) if (f in r) p[f] = r[f]; return p; });
   }
   return out;
@@ -288,7 +344,8 @@ export function applyOptions<T = any>(rows: T[], opts?: SelectOptions): T[] {
 
 /** Column list for SELECT. */
 export function sqlColumns(opts: SelectOptions | undefined, d: SqlDialect): string {
-  return opts?.fields?.length ? opts.fields.map(f => d.id(f)).join(', ') : '*';
+  const fields = fieldList(opts);
+  return fields ? fields.map(f => d.id(f)).join(', ') : '*';
 }
 
 /** ORDER BY / LIMIT / OFFSET tail. Text columns sort numerically first (via d.num), then as text. */
@@ -299,9 +356,11 @@ export function sqlTail(opts: SelectOptions | undefined, d: SqlDialect): string 
   if (keys.length) {
     sql += ' ORDER BY ' + keys.map(([f, dir]) => {
       const col = d.id(f), up = dir.toUpperCase();
-      // NULLs last in both directions, matching the in-memory order
+      // Same order as in memory: NULLs last either way; then numbers before text (reversed by DESC)
       const nulls = `CASE WHEN ${col} IS NULL THEN 1 ELSE 0 END, `;
-      return nulls + (d.num ? `${d.num(col)} ${up}, ${col} ${up}` : `${col} ${up}`);
+      if (!d.num) return nulls + `${col} ${up}`;
+      const n = d.num(col);
+      return nulls + `CASE WHEN ${n} IS NULL THEN 1 ELSE 0 END ${up}, ${n} ${up}, ${col} ${up}`;
     }).join(', ');
   }
   const limit = nonNegInt(opts.limit, 'limit'), offset = nonNegInt(opts.offset, 'offset');
@@ -313,8 +372,8 @@ export function sqlTail(opts: SelectOptions | undefined, d: SqlDialect): string 
 
 /** Fields referenced by options, as null samples for schema preparation. */
 export function optionFields(opts?: SelectOptions): Record<string, null> {
-  const out: Record<string, null> = {};
+  const out: Record<string, null> = Object.create(null);
   for (const [f] of sortKeys(opts)) out[f] = null;
-  for (const f of opts?.fields ?? []) out[f] = null;
+  for (const f of fieldList(opts) ?? []) out[f] = null;
   return out;
 }

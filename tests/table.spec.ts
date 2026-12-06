@@ -53,6 +53,15 @@ describe('typed tables', () => {
       users.insert({ name: 'x' });
       // @ts-expect-error update cannot change _id
       users.update({ _id: 5 }, {});
+      const tags = db.table<{ _id: number; name: string }>('tags');
+      // @ts-expect-error no numeric fields: increment accepts nothing
+      tags.increment({ name: 1 }, {});
+      const opts: import('../src').TypedSelectOptions<User> = { fields: ['name'] };
+      users.select({}, opts).then(rows => {
+        // @ts-expect-error options that may project give rows whose fields may be missing
+        rows[0].age.toFixed();
+      });
+      users.select({}, { orderBy: 'age' }).then(rows => rows[0].age.toFixed()); // no projection: full rows
     };
     expect(typeof checks).toBe('function');
   });

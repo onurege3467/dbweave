@@ -41,6 +41,7 @@ export class ZPackDatabase {
         this.fd = await fsp.open(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT);
       } else throw err;
     }
+    await this._recover();
     const stat = await this.fd.stat();
     this.fileSize = BigInt(stat.size);
     this._contentEnd = this.fileSize;
@@ -63,6 +64,8 @@ export class ZPackDatabase {
   async vacuum(): Promise<void> {
     this._ensureOpen();
     return this._enqueue(async () => {
+      // vacuum replaces the file a rollback would truncate
+      if (this._inTx) throw new Error('ZPack: vacuum is not allowed during a transaction');
       const tempPath = this.filePath + ".tmp";
       const tempDb = new ZPackDatabase(tempPath, { autoFlush: false, compression: this._compression });
       await tempDb.open();
@@ -171,21 +174,55 @@ export class ZPackDatabase {
 
   keys(): number[] { return Array.from(this.index.keys()); }
 
-  /** A point to roll back to. Every write (footer included) appends at fileSize, so truncating undoes it. */
-  snapshot(): Promise<ZPackSnapshot> {
-    return this._enqueue(async () => ({
-      fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
-      index: new Map(this.index), deleted: new Set(this.deleted),
-    }));
-  }
+  /** Undo marker: while it exists, the file's committed length is the number it holds. */
+  private get _txPath(): string { return this.filePath + '.tx'; }
+  private _inTx = false;
 
-  restore(s: ZPackSnapshot): Promise<void> {
+  /**
+   * Starts a transaction. Every write (footer included) appends at fileSize, so truncating to the
+   * length recorded here undoes it. The length is synced to disk first, so a crash before commit
+   * is rolled back on the next open.
+   */
+  begin(): Promise<ZPackSnapshot> {
     return this._enqueue(async () => {
       this._ensureOpen();
+      const fh = await fsp.open(this._txPath, 'w');
+      try { await fh.writeFile(String(this.fileSize)); await fh.sync(); } finally { await fh.close(); }
+      this._inTx = true;
+      return {
+        fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
+        index: new Map(this.index), deleted: new Set(this.deleted),
+      };
+    });
+  }
+
+  /** Makes the transaction's writes durable, then drops the undo marker. */
+  commit(): Promise<void> {
+    return this._enqueue(async () => {
+      await this.fd!.sync();
+      await fsp.unlink(this._txPath);
+      this._inTx = false;
+    });
+  }
+
+  rollback(s: ZPackSnapshot): Promise<void> {
+    return this._enqueue(async () => {
       await this.fd!.truncate(Number(s.fileSize));
+      await this.fd!.sync();
       this.fileSize = s.fileSize; this._contentEnd = s.contentEnd; this._nextId = s.nextId;
       this.index = new Map(s.index); this.deleted = new Set(s.deleted);
+      await fsp.unlink(this._txPath).catch(() => {});
+      this._inTx = false;
     });
+  }
+
+  /** After a crash inside a transaction: cut the file back to its committed length. */
+  private async _recover(): Promise<void> {
+    let raw: string;
+    try { raw = await fsp.readFile(this._txPath, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return; throw e; }
+    const len = /^\d+$/.test(raw) ? BigInt(raw) : null;
+    if (len !== null && len < BigInt((await this.fd!.stat()).size)) { await this.fd!.truncate(Number(len)); await this.fd!.sync(); }
+    await fsp.unlink(this._txPath);
   }
 
   private _ensureOpen(): void {
@@ -350,17 +387,24 @@ export class ZPackAdapter extends IDatabase {
     this.initPromise = this._init();
   }
 
-  /** Truncates the file and restores the indexes on rollback. Other operations wait; use `tx` inside, never `db`. */
+  /**
+   * Writes go to the file, guarded by a synced undo marker: rollback (or the next open after a crash)
+   * truncates them away and restores the indexes. Other operations wait; use `tx` inside, never `db`.
+   */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
-    return this.exclusive('_executing', async () => {
+    let tx!: this;
+    const res = await this.exclusive('_executing', async () => {
       await this.initPromise;
-      const file = await this.db.snapshot();
+      const file = await this.db.begin();
       const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary });
-      return this.runTx(this.txView({ _executing: Promise.resolve() }), fn, async () => {}, async () => {
-        await this.db.restore(file);
+      tx = this.txView({ _executing: Promise.resolve() });
+      return this.runTx(tx, fn, () => this.db.commit(), async () => {
+        await this.db.rollback(file);
         Object.assign(this, state);
       });
     });
+    await this.afterCommit(tx);
+    return res;
   }
 
   private async _init(): Promise<void> {
@@ -455,7 +499,8 @@ export class ZPackAdapter extends IDatabase {
   private _coerce(table: string, data: any, id: number): Record<string, string> {
     const out: Record<string, string> = { t: table, _id: String(id) };
     for (const [k, v] of Object.entries(data || {})) {
-      if (k !== 't' && k !== '_id') out[k] = typeof v === 'string' ? v : JSON.stringify(v);
+      if (k === 't' || k === '_id' || v == null) continue; // null is stored as missing, never as the text 'null'
+      out[k] = typeof v === 'string' ? v : JSON.stringify(v);
     }
     return out;
   }

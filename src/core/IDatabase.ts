@@ -63,13 +63,29 @@ export abstract class IDatabase {
     return tx;
   }
 
-  /** Runs `fn` on `tx`, then commits (and fires the held hooks) or rolls back and rethrows. */
+  /**
+   * Runs `fn` on `tx`, then commits, or rolls back and rethrows. A failed commit also rolls back,
+   * so the connection never stays inside an open transaction. Call `afterCommit(tx)` once the
+   * transaction's connection or gate is released.
+   */
   protected async runTx<R>(tx: this, fn: (tx: IDatabase) => Promise<R>, commit: () => Promise<unknown>, rollback: () => Promise<unknown>): Promise<R> {
     let res: R;
-    try { res = await fn(tx); } catch (e) { await rollback(); throw e; }
-    await commit();
-    for (const [h, t, d] of (tx as any)._txHooks as Array<[HookType, string, any]>) await this.runHooks(h, t, d);
+    try {
+      res = await fn(tx);
+      await commit();
+    } catch (e) {
+      await rollback();
+      throw e;
+    }
     return res;
+  }
+
+  /**
+   * Fires the after* hooks a committed transaction held. Runs after the transaction's gate is released,
+   * so a hook may use the database again without waiting on the transaction it belongs to.
+   */
+  protected async afterCommit(tx: this): Promise<void> {
+    for (const [h, t, d] of (tx as any)._txHooks as Array<[HookType, string, any]>) await this.runHooks(h, t, d);
   }
 
   /**

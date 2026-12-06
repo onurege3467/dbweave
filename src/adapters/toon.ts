@@ -17,6 +17,8 @@ export class ToonDatabase extends IDatabase {
   private initPromise: Promise<void>;
   /** Set while a transaction runs: uncommitted data is never saved. */
   private txActive = false;
+  /** The committed data while a transaction runs. */
+  private txSnap: Record<string, any[]> | null = null;
 
   constructor(config: ToonConfig) {
     super();
@@ -66,6 +68,8 @@ export class ToonDatabase extends IDatabase {
   }
 
   private _queueRequest<T>(operation: () => T): Promise<T> {
+    // A call that passed the gate just before a transaction opened must not write into it
+    if (this.txActive && this._txHooks === null) return this._gate().then(() => this._queueRequest(operation));
     return new Promise((resolve, reject) => {
       this.writeQueue.push({ operation, resolve, reject });
       this._processQueue();
@@ -109,36 +113,51 @@ export class ToonDatabase extends IDatabase {
   }
 
   private flushSync(): void {
-    if (this.isDirty) {
+    // During a transaction only the committed snapshot may reach disk
+    const live = !this.txSnap && this.isDirty;
+    const data = this.txSnap ?? (live ? this.db : null);
+    if (data) {
       try {
-        writeFileSync(this.filePath, stringify(this.db));
-        this.isDirty = false;
+        writeFileSync(this.filePath, stringify(data));
+        if (live) this.isDirty = false;
       } catch (error) { }
     }
   }
 
   /**
    * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
-   * and nothing is saved to disk before it commits. Use `tx` inside, never `db`.
+   * and nothing uncommitted reaches disk (an exit during it writes the last committed state).
+   * Use `tx` inside, never `db`.
    */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
-    return this.exclusive('initPromise', async open => {
+    let tx!: this;
+    const res = await this.exclusive('initPromise', async open => {
       const snap = structuredClone(this.db);
+      this.txSnap = snap;
       this.txActive = true;
       try {
-        return await this.runTx(this.txView({ initPromise: open }), fn, async () => {}, async () => {
+        tx = this.txView({ initPromise: open });
+        return await this.runTx(tx, fn, async () => {}, async () => {
           this.db = snap;
           this.isDirty = true;
         });
       } finally {
         this.txActive = false;
+        this.txSnap = null;
         if (this.isDirty) this._scheduleSave();
       }
     });
+    await this.afterCommit(tx);
+    return res;
   }
 
-  async ensureTable(table: string): Promise<void> {
-    await this.initPromise;
+  /** Waits until no transaction other than the caller's own is open. */
+  private async _gate(): Promise<void> {
+    do await this.initPromise; while (this.txActive && this._txHooks === null);
+  }
+
+    async ensureTable(table: string): Promise<void> {
+    await this._gate();
     if (!Array.isArray(this.db[table])) {
       return this._queueRequest(() => {
         this.db[table] = [];
@@ -200,7 +219,7 @@ export class ToonDatabase extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.initPromise;
+      await this._gate();
       const tableData = this._getTable(table);
       const results = applyOptions(tableData.filter(matcher(where)), options);
       return JSON.parse(JSON.stringify(results)) as T[];
@@ -213,7 +232,7 @@ export class ToonDatabase extends IDatabase {
   }
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    await this.initPromise;
+    await this._gate();
     await this.ensureTable(table);
     const ex = await this.selectOne(table, where);
     if (ex) {
@@ -229,16 +248,19 @@ export class ToonDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     return this._execute('bulkInsert', table, async () => {
       if (!dataArray.length) return 0;
+      await this.prepareBulk(table, dataArray);
       await this.ensureTable(table);
-      return this._queueRequest(() => {
+      const rows = await this._queueRequest(() => {
         const tableData = this._getTable(table);
         let maxId = tableData.reduce((max, row) => (row._id > max ? row._id : max), 0);
-        dataArray.forEach(data => {
-          maxId++;
-          this.db[table].push({ _id: maxId, ...data });
+        return dataArray.map(data => {
+          const row = { _id: ++maxId, ...data };
+          this.db[table].push(row);
+          return row;
         });
-        return dataArray.length;
       });
+      await this.finishBulk(table, rows);
+      return rows.length;
     });
   }
 

@@ -84,18 +84,46 @@ export class MySQLDatabase extends IDatabase {
   }
 
   /**
-   * Runs `fn` on one pooled connection inside a transaction.
-   * MySQL commits implicitly on DDL, so tables and columns a transaction would create are best created before it.
+   * Runs `fn` on one pooled connection inside a transaction. Tables and columns it needs are created
+   * on another connection (see _ddl), so they stay even if the transaction rolls back.
    */
   async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
     const conn = await (await this._connectionPromise).getConnection();
+    const tx = this.txView({ _connectionPromise: Promise.resolve(conn) });
+    let res: R;
     try {
       await conn.beginTransaction();
-      const tx = this.txView({ _connectionPromise: Promise.resolve(conn) });
-      return await this.runTx(tx, fn, () => conn.commit(), () => conn.rollback().catch(() => {}));
+      res = await this.runTx(tx, fn, () => conn.commit(), () => conn.rollback().catch(() => {}));
     } finally {
       conn.release();
     }
+    await this.afterCommit(tx);
+    return res;
+  }
+
+  /**
+   * MySQL commits a transaction implicitly on DDL, so inside one, schema changes run on their own
+   * pooled connection and the transaction's writes stay atomic. If the transaction already holds the
+   * table's lock, the change could never get it: it gives up after a few seconds instead of hanging.
+   */
+  private async _ddl(sql: string, table: string): Promise<void> {
+    if (this._txHooks === null) { await this.query(sql); return; }
+    const conn = await (await this._ownPool()).getConnection();
+    try {
+      await conn.query('SET SESSION lock_wait_timeout = 5');
+      await conn.query(sql);
+    } catch (e: any) {
+      if (e?.code !== 'ER_LOCK_WAIT_TIMEOUT') throw e;
+      throw new Error(`Cannot change the schema of "${table}" inside a transaction that already used it (MySQL DDL needs the table lock); write a row with these columns before the transaction`);
+    } finally {
+      await conn.query('SET SESSION lock_wait_timeout = DEFAULT').catch(() => {});
+      conn.release();
+    }
+  }
+
+  /** The adapter's pool, also from a transaction view (whose connection promise is its connection). */
+  private async _ownPool(): Promise<Pool> {
+    return this.pool ?? (await this._connectionPromise);
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
@@ -107,7 +135,7 @@ export class MySQLDatabase extends IDatabase {
         'SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?', [table]);
       if (!cols.length) {
         const defs = keys.filter(k => k !== '_id').map(k => `${qi(k)} TEXT`);
-        await this.query(`CREATE TABLE IF NOT EXISTS ${qi(table)} (_id INT PRIMARY KEY AUTO_INCREMENT${defs.length ? ', ' + defs.join(', ') : ''}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        await this._ddl(`CREATE TABLE IF NOT EXISTS ${qi(table)} (_id INT PRIMARY KEY AUTO_INCREMENT${defs.length ? ', ' + defs.join(', ') : ''}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`, table);
         this._schema.set(table, ['_id', ...keys]);
         return;
       }
@@ -115,7 +143,7 @@ export class MySQLDatabase extends IDatabase {
       missing = this._schema.missing(table, keys)!;
     }
     for (const key of missing) {
-      await this.query(`ALTER TABLE ${qi(table)} ADD COLUMN ${qi(key)} TEXT`).catch(e => {
+      await this._ddl(`ALTER TABLE ${qi(table)} ADD COLUMN ${qi(key)} TEXT`, table).catch(e => {
         if (e.code !== 'ER_DUP_FIELDNAME') throw e;
       });
       this._schema.add(table, key);
@@ -128,7 +156,7 @@ export class MySQLDatabase extends IDatabase {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map(() => '?').join(",")})`;
-      const result = await this.query(sql, Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
+      const result = await this.query(sql, Object.values(data).map(v => this._serializeValue(v)));
       return result.insertId;
     });
     await this.runHooks('afterInsert', table, { _id: id, ...data });
@@ -142,7 +170,7 @@ export class MySQLDatabase extends IDatabase {
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(", ");
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
-      const result = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...values]);
+      const result = await this.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...values]);
       return result.affectedRows;
     });
   }
@@ -232,11 +260,15 @@ export class MySQLDatabase extends IDatabase {
   }
 
   private _serializeValue(v: any): any {
+    if (v === undefined) return null;
     if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
-  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: c => `CAST(${c} AS DOUBLE)` };
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), 
+    // decimal text (as in memory) read as a number, anything else NULL (a plain CAST turns 'abc' into 0)
+    num: c => `(CASE WHEN ${c} REGEXP '^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' THEN CAST(${c} AS DOUBLE) END)`,
+  };
 
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
     const { clause, values } = toSql(where, this._dialect);
