@@ -2,6 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import { Pool } from 'pg';
 import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
+import { toSql, SqlDialect } from '../core/query';
 
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
@@ -220,16 +221,13 @@ export class PostgreSQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
+  private readonly _dialect: SqlDialect = { id: k => `"${k}"`, param: n => `$${n}`, value: v => this._serializeValue(v) };
+
   private _buildWhereClause(where: Record<string, any> | null, offset: number = 0): { whereClause: string; values: any[] } {
-    if (!where) return { whereClause: '', values: [] };
-    const safeWhere = where as Record<string, any>;
-    const keys = Object.keys(safeWhere);
-    if (!keys.length) return { whereClause: '', values: [] };
-    return {
-      whereClause: 'WHERE ' + keys.map((k, i) => `"${k}" = $${i + 1 + offset}`).join(' AND '),
-      values: keys.map(k => this._serializeValue(safeWhere[k]))
-    };
+    const { clause, values } = toSql(where, this._dialect, offset);
+    return { whereClause: clause, values };
   }
+
 }
 
 export default PostgreSQLDatabase;

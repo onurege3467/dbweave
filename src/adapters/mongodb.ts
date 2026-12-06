@@ -1,6 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { MongoClient, Db, ObjectId } from "mongodb";
 import { MongoDBConfig } from '../core/types';
+import { toMongo } from '../core/query';
 
 export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
@@ -110,12 +111,7 @@ export class MongoDBDatabase extends IDatabase {
 
   // Helper: _id handling and query formatting
   private _formatQuery(where: any): any {
-    if (!where) return {};
-    const query: any = { ...where };
-    if (query._id && typeof query._id === 'string' && ObjectId.isValid(query._id)) {
-      query._id = new ObjectId(query._id);
-    }
-    return query;
+    return toMongo(where, v => (typeof v === 'string' && ObjectId.isValid(v) ? new ObjectId(v) : v));
   }
 
   private _serialize(doc: any): any {

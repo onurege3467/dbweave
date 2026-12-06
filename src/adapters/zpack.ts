@@ -4,6 +4,7 @@ const fsp = fs.promises;
 import path from 'path';
 import zlib from 'zlib';
 import { ZPackConfig } from '../core/types';
+import { matcher } from '../core/query';
 
 /**
  * ZPackDatabase: Low-level Binary Storage
@@ -379,6 +380,7 @@ export class ZPackAdapter extends IDatabase {
       }
     }
     const results: T[] = [];
+    const m = matcher(where);
     for (const [logicalId, physicalId] of this.keyIndex.get(table)!.entries()) {
       let row = this.rowCache.get(table)!.get(logicalId);
       if (!row) {
@@ -387,7 +389,7 @@ export class ZPackAdapter extends IDatabase {
         row = doc;
         this.rowCache.get(table)!.set(logicalId, row);
       }
-      if (this._matches(row, where)) results.push({ ...row } as unknown as T);
+      if (m(row)) results.push({ ...row } as unknown as T);
     }
     return results;
   }
@@ -423,11 +425,6 @@ export class ZPackAdapter extends IDatabase {
       if (k !== 't' && k !== '_id') out[k] = typeof v === 'string' ? v : JSON.stringify(v);
     }
     return out;
-  }
-
-  private _matches(row: any, where: Record<string, any> | null): boolean {
-    if (!where || Object.keys(where).length === 0) return true;
-    return Object.entries(where).every(([k, v]) => String(row[k]) === String(v));
   }
 
   // --- PUBLIC METHODS (With Queue) ---

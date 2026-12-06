@@ -1,6 +1,7 @@
 import { IDatabase } from '../core/IDatabase';
 import { createClient, RedisClientType } from 'redis';
 import { RedisConfig } from '../core/types';
+import { matcher } from '../core/query';
 
 export class RedisDatabase extends IDatabase {
   private config: RedisConfig;
@@ -58,19 +59,15 @@ export class RedisDatabase extends IDatabase {
   /** Storage id: `_id`, else `id` (null counts as missing). */
   private _rowId(row: any): string { return String(row._id ?? row.id); }
 
-  private _matches(row: any, where: Record<string, any>): boolean {
-    for (const k in where) if (String(row[k]) !== String(where[k])) return false;
-    return true;
-  }
-
   private async _load(table: string, ids: string[], where: Record<string, any>): Promise<any[]> {
     if (!ids.length) return [];
     const vals = await this.client!.mGet(ids.map(id => this._getKey(table, id)));
     const rows: any[] = [];
+    const m = matcher(where);
     for (const v of vals) {
       if (!v) continue;
       const row = JSON.parse(v);
-      if (this._matches(row, where)) rows.push(row);
+      if (m(row)) rows.push(row);
     }
     return rows;
   }

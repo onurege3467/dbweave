@@ -2,6 +2,7 @@ import { IDatabase, ownValue } from '../core/IDatabase';
 import mysql, { Pool } from "mysql2/promise";
 import { MySQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
+import { toSql, SqlDialect } from '../core/query';
 
 /** Quotes a MySQL identifier. */
 const qi = (id: string | undefined) => '`' + String(id).replace(/`/g, '``') + '`';
@@ -124,9 +125,9 @@ export class MySQLDatabase extends IDatabase {
     return this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...where });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(", ");
-      const wKeys = Object.keys(where);
-      const sql = `UPDATE ${qi(table)} SET ${set} WHERE ${wKeys.map(k => `${qi(k)} = ?`).join(" AND ")}`;
-      const result = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v)]);
+      const { whereClause, values } = this._buildWhereClause(where);
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
+      const result = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...values]);
       return result.affectedRows;
     });
   }
@@ -135,10 +136,8 @@ export class MySQLDatabase extends IDatabase {
     await this.runHooks('beforeDelete', table, where);
     return this._execute('delete', table, async () => {
       await this.ensureTable(table, where);
-      const keys = Object.keys(where);
-      const whereClause = keys.length > 0 ? `WHERE ${keys.map(k => `${qi(k)} = ?`).join(" AND ")}` : '';
-      const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
-      const result = await this.query(sql, Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
+      const { whereClause, values } = this._buildWhereClause(where);
+      const result = await this.query(`DELETE FROM ${qi(table)} ${whereClause}`, values);
       return result.affectedRows;
     });
   }
@@ -146,9 +145,8 @@ export class MySQLDatabase extends IDatabase {
   async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
     return this._execute('select', table, async () => {
       await this.ensureTable(table, where || {});
-      const keys = where ? Object.keys(where) : [];
-      const sql = `SELECT * FROM ${qi(table)} ` + (keys.length ? ' WHERE ' + keys.map(k => `${qi(k)} = ?`).join(" AND ") : '');
-      const rows = await this.query(sql, keys.map(k => typeof where![k] === 'object' ? JSON.stringify(where![k]) : where![k]));
+      const { whereClause, values } = this._buildWhereClause(where);
+      const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
       return rows.map((row: any) => {
         const nr: any = {};
         for (const k in row) { try { nr[k] = JSON.parse(row[k]); } catch { nr[k] = row[k]; } }
@@ -185,9 +183,9 @@ export class MySQLDatabase extends IDatabase {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, where);
       const set = Object.keys(incs).map(f => `${qi(f)} = ${qi(f)} + ?`).join(', ');
-      const wKeys = Object.keys(where);
-      const sql = `UPDATE ${qi(table)} SET ${set} WHERE ${wKeys.map(k => `${qi(k)} = ?`).join(" AND ")}`;
-      const result = await this.query(sql, [...Object.values(incs), ...Object.values(where).map(v => typeof v === 'object' ? JSON.stringify(v) : v)]);
+      const { whereClause, values } = this._buildWhereClause(where);
+      const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
+      const result = await this.query(sql, [...Object.values(incs), ...values]);
       return result.affectedRows;
     });
   }
@@ -214,15 +212,13 @@ export class MySQLDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v) };
+
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
-    if (!where) return { whereClause: '', values: [] };
-    const keys = Object.keys(where);
-    if (!keys.length) return { whereClause: '', values: [] };
-    return {
-      whereClause: 'WHERE ' + keys.map(k => `${qi(k)} = ?`).join(' AND '),
-      values: Object.values(where).map(v => this._serializeValue(v))
-    };
+    const { clause, values } = toSql(where, this._dialect);
+    return { whereClause: clause, values };
   }
+
 }
 
 export default MySQLDatabase;

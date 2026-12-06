@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import { writeFileSync } from 'fs';
 import path from 'path';
 import { JsonConfig } from '../core/types';
+import { matcher } from '../core/query';
 
 export class JsonDatabase extends IDatabase {
   private filePath: string;
@@ -78,11 +79,6 @@ export class JsonDatabase extends IDatabase {
     return this.pretty ? JSON.stringify(this.db, null, 2) : JSON.stringify(this.db);
   }
 
-  private _matches(row: any, where: Record<string, any>, keys: string[]): boolean {
-    for (const k of keys) if (String(row[k]) !== String(where[k])) return false;
-    return true;
-  }
-
   private _queueRequest<T>(operation: () => T): Promise<T> {
     return new Promise((resolve, reject) => {
       this.writeQueue.push({ operation, resolve, reject });
@@ -147,8 +143,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        const keys = Object.keys(where);
-        for (const row of this.db[table]) if (this._matches(row, where, keys)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
+        const m = matcher(where);
+        for (const row of this.db[table]) if (m(row)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
         this.runHooks('afterUpdate', table, { affected });
         return affected;
       });
@@ -161,8 +157,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         const initial = this.db[table].length;
-        const keys = Object.keys(where);
-        this.db[table] = this.db[table].filter(row => !this._matches(row, where, keys));
+        const m = matcher(where);
+        this.db[table] = this.db[table].filter(row => !m(row));
         const affected = initial - this.db[table].length;
         this.runHooks('afterDelete', table, { affected });
         return affected;
@@ -174,8 +170,7 @@ export class JsonDatabase extends IDatabase {
     return this._execute('select', table, async () => {
       await this.initPromise;
       const rows = this.db[table] || [];
-      const keys = where ? Object.keys(where) : [];
-      const results = keys.length ? rows.filter(row => this._matches(row, where!, keys)) : rows;
+      const results = rows.filter(matcher(where));
       return structuredClone(results) as T[];
     });
   }
@@ -184,8 +179,7 @@ export class JsonDatabase extends IDatabase {
     return this._execute('selectOne', table, async () => {
       await this.initPromise;
       const rows = this.db[table] || [];
-      const keys = where ? Object.keys(where) : [];
-      const row = keys.length ? rows.find(r => this._matches(r, where!, keys)) : rows[0];
+      const row = rows.find(matcher(where));
       return row ? structuredClone(row) as T : null;
     });
   }
@@ -232,9 +226,9 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        const keys = Object.keys(where);
+        const m = matcher(where);
         for (const row of this.db[table]) {
-          if (this._matches(row, where, keys)) {
+          if (m(row)) {
             for (const f in incs) row[f] = (Number(row[f]) || 0) + incs[f];
             this._seenId(table, row._id);
             affected++;

@@ -4,6 +4,7 @@ import { writeFileSync, existsSync } from 'fs';
 import path from 'path';
 import { stringify, parse } from '../core/toonFormat';
 import { ToonConfig } from '../core/types';
+import { matcher } from '../core/query';
 
 export class ToonDatabase extends IDatabase {
   private filePath: string;
@@ -146,8 +147,9 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         let affected = 0;
         const tableData = this._getTable(table);
+        const m = matcher(where);
         tableData.forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) {
+          if (m(row)) {
             Object.assign(row, data);
             affected++;
           }
@@ -165,9 +167,8 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         const tableData = this._getTable(table);
         const initial = tableData.length;
-        this.db[table] = tableData.filter(row =>
-          !Object.keys(where).every(k => String(row[k]) === String(where[k]))
-        );
+        const m = matcher(where);
+        this.db[table] = tableData.filter(row => !m(row));
         const affected = initial - this.db[table].length;
         this.runHooks('afterDelete', table, { affected });
         return affected;
@@ -179,9 +180,7 @@ export class ToonDatabase extends IDatabase {
     return this._execute('select', table, async () => {
       await this.initPromise;
       const tableData = this._getTable(table);
-      const results = where && Object.keys(where).length > 0
-        ? tableData.filter(row => Object.keys(where).every(k => String(row[k]) === String(where[k])))
-        : tableData;
+      const results = tableData.filter(matcher(where));
       return JSON.parse(JSON.stringify(results)) as T[];
     });
   }
@@ -227,8 +226,9 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         let affected = 0;
         const tableData = this._getTable(table);
+        const m = matcher(where);
         tableData.forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) {
+          if (m(row)) {
             for (const [f, v] of Object.entries(incs)) row[f] = (Number(row[f]) || 0) + v;
             affected++;
           }

@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { SQLiteConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
+import { toSql, SqlDialect } from '../core/query';
 
 /** Backtick-quoted identifier: unlike "x", an unknown name errors instead of becoming a string literal. */
 const qi = (id: string) => '`' + String(id).replace(/`/g, '``') + '`';
@@ -200,16 +201,13 @@ export class SQLiteDatabase extends IDatabase {
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v) };
+
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
-    if (!where) return { whereClause: '', values: [] };
-    const safeWhere = where as Record<string, any>;
-    const keys = Object.keys(safeWhere);
-    if (!keys.length) return { whereClause: '', values: [] };
-    return {
-      whereClause: 'WHERE ' + keys.map(k => `${qi(k)} = ?`).join(' AND '),
-      values: keys.map(k => this._serializeValue(safeWhere[k]))
-    };
+    const { clause, values } = toSql(where, this._dialect);
+    return { whereClause: clause, values };
   }
+
 }
 
 export default SQLiteDatabase;
