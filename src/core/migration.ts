@@ -43,7 +43,7 @@ export class MigrationManager {
     const timestamp = Date.now();
     const filename = `${timestamp}_${name}.ts`;
     const filePath = path.join(this.migrationsDir, filename);
-    const template = `import { IDatabase } from "../database/IDatabase";\n\nexport const up = async (db: IDatabase) => {\n  // Migration logic here\n};\n\nexport const down = async (db: IDatabase) => {\n  // Rollback logic here\n};\n`;
+    const template = `import type { IDatabase } from "dbweave";\n\nexport const up = async (db: IDatabase) => {\n  // Migration logic here\n};\n\nexport const down = async (db: IDatabase) => {\n  // Rollback logic here\n};\n`;
     fs.writeFileSync(filePath, template);
     return filename;
   }
