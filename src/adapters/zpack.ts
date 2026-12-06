@@ -188,7 +188,8 @@ export class ZPackDatabase {
       this._ensureOpen();
       const fh = await fsp.open(this._txPath, 'w');
       try { await fh.writeFile(String(this.fileSize)); await fh.sync(); } finally { await fh.close(); }
-      await this._syncDir(); // the marker's directory entry is durable before any data write
+      try { await this._syncDir(); } // the marker's directory entry is durable before any data write
+      catch (e) { await this._dropMarker().catch(() => {}); throw e; } // never leave a marker behind that later writes do not honor
       this._inTx = true;
       return {
         fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
@@ -425,8 +426,8 @@ export class ZPackAdapter extends IDatabase {
       const file = await this.db.begin();
       tx = this.txView({ _executing: Promise.resolve() });
       return this.runTx(tx, fn, () => this.db.commit(), async () => {
-        await this.db.rollback(file);
-        Object.assign(this, state);
+        try { await this.db.rollback(file); }
+        finally { Object.assign(this, state); } // the caches match the restored file even if cleanup failed
       });
     });
     await this.afterCommit(tx);
@@ -467,7 +468,7 @@ export class ZPackAdapter extends IDatabase {
       const value = plainEq(where, field);
       const index = value != null ? this.secondary.get(table)?.get(field) : undefined;
       if (index) {
-        const matches = index.get(String(value));
+        const matches = index.get(ZPackAdapter._ixk(value));
         if (matches) {
           const m = matcher(where); // same predicate as a scan
           const results: T[] = [];
@@ -507,6 +508,9 @@ export class ZPackAdapter extends IDatabase {
     }
   }
 
+  /** Index key of a value: Dates as ISO text, as they are stored and as the matcher compares them. */
+  private static _ixk(v: any): string { return v instanceof Date ? v.toISOString() : String(v); }
+
   private _updateSecondaryIndex(table: string, logicalId: number, data: any, oldData: any = null): void {
     const fields = this.indexedFields.get(table);
     if (!fields) return;
@@ -515,9 +519,9 @@ export class ZPackAdapter extends IDatabase {
       if (!tableIndex.has(field)) tableIndex.set(field, new Map());
       const fieldMap = tableIndex.get(field)!;
       // null/missing is never indexed, so the text 'null' only finds rows that hold it
-      if (oldData && oldData[field] != null) fieldMap.get(String(oldData[field]))?.delete(logicalId);
+      if (oldData && oldData[field] != null) fieldMap.get(ZPackAdapter._ixk(oldData[field]))?.delete(logicalId);
       if (data[field] != null) {
-        const newVal = String(data[field]);
+        const newVal = ZPackAdapter._ixk(data[field]);
         if (!fieldMap.has(newVal)) fieldMap.set(newVal, new Set());
         fieldMap.get(newVal)!.add(logicalId);
       }
@@ -528,7 +532,7 @@ export class ZPackAdapter extends IDatabase {
     const out: Record<string, string> = { t: table, _id: String(id) };
     for (const [k, v] of Object.entries(data || {})) {
       if (k === 't' || k === '_id' || v == null) continue; // null is stored as missing, never as the text 'null'
-      out[k] = typeof v === 'string' ? v : JSON.stringify(v);
+      out[k] = typeof v === 'string' ? v : v instanceof Date ? v.toISOString() : JSON.stringify(v);
     }
     return out;
   }

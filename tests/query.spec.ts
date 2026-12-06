@@ -117,6 +117,7 @@ describe('query core', () => {
     expect(likeMatcher('_')('😀')).toBe(true); // one code point
     expect(likeMatcher('_')('İ')).toBe(true); // lowercases to two code points, still one character
     expect(likeMatcher('a_b')('aİb')).toBe(true);
+    expect(likeMatcher('ος')('ΟΣ')).toBe(true); // final sigma
     expect(likeMatcher('')('')).toBe(true);
     expect(likeMatcher('%')('')).toBe(true);
     expect(likeToRegExp('%%a%%').source).toBe('^.*a.*$');
@@ -155,7 +156,7 @@ describe('query core', () => {
     const eq = toSql({ t: at }, d);
     expect(eq.clause).toBe('WHERE ("t" = ? OR "t" = ?)');
     expect(eq.values).toEqual([at, '2026-01-01 00:00:00']);
-    expect(toSql({ t: { $gte: at } }, d).clause).toBe(`WHERE (("t" LIKE '____-__-__T%' AND "t" >= ?) OR (NOT "t" LIKE '____-__-__T%' AND "t" > ?))`);
+    expect(toSql({ t: { $gte: at } }, d).clause).toBe(`WHERE (("t" LIKE '%T%' AND "t" >= ?) OR (NOT "t" LIKE '%T%' AND "t" > ?))`);
     expect(toSql({ t: { $in: [at] } }, d).values).toHaveLength(2);
   });
 });

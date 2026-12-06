@@ -141,7 +141,8 @@ export function likeToRegExp(pattern: string): RegExp {
  */
 export function likeMatcher(pattern: string): (s: string) => boolean {
   // split first, then fold each code point: '_' stays one original character even when its lowercase is longer
-  const fold = (t: string) => Array.from(t, c => c.toLowerCase());
+  // final sigma folds like sigma (whole-string lowercasing would have made 'ΟΣ' match 'ος')
+  const fold = (t: string) => Array.from(t, c => c.toLowerCase().replace(/ς/g, 'σ'));
   const p = fold(pattern.replace(/%+/g, '%'));
   return (text: string) => {
     const s = fold(text);
@@ -241,7 +242,7 @@ export function toSql(where: Where, d: SqlDialect, offset = 0): { clause: string
           // Legacy text has whole seconds: with milliseconds in the operand, >= becomes > and < becomes <=.
           const ms = (c.value as Date).getUTCMilliseconds() > 0;
           const lop = ms && c.op === '$gte' ? '>' : ms && c.op === '$lt' ? '<=' : SQL_CMP[c.op];
-          const iso = `${col} LIKE '____-__-__T%'`;
+          const iso = `${col} LIKE '%T%'`; // ISO text (expanded years too); legacy text has no 'T'
           return `((${iso} AND ${col} ${SQL_CMP[c.op]} ${p(c.value)}) OR (NOT ${iso} AND ${col} ${lop} ${p(l)}))`;
         }
         const lhs = typeof c.value === 'number' && d.num ? d.num(col) : col;

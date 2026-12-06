@@ -402,7 +402,7 @@ describe('Review round 7', () => {
   });
 
   it('CacheWrapper: a write clears selectOne results too', async () => {
-    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c7.json') }, cache: { type: 'memory' } } as any);
+    const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c7.json'), cache: { type: 'memory' } } } as any);
     await db.insert('t', { k: 1, v: 'old' });
     expect((await db.selectOne('t', { k: 1 })).v).toBe('old');
     await db.update('t', { v: 'new' }, { k: 1 });
@@ -455,13 +455,46 @@ describe('Review round 8', () => {
   });
 
   it('CacheWrapper: after* hooks of a transaction see fresh data', async () => {
-    const db: any = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c8.json') }, cache: { type: 'memory' } } as any);
+    const db: any = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'c8.json'), cache: { type: 'memory' } } } as any);
     await db.insert('u', { n: 'a' });
     expect(await db.select('u')).toHaveLength(1); // cached
     let seen = -1;
     db.on('afterInsert', async (t: string) => { if (t === 'u') seen = (await db.select('u')).length; });
     await db.transaction(async (tx: any) => { await tx.insert('u', { n: 'b' }); });
     expect(seen).toBe(2);
+    await db.close();
+  });
+});
+
+describe('Review round 9', () => {
+  it('ZPack: an indexed Date finds its row', async () => {
+    const db = createDatabase({ adapter: 'zpack', config: { path: path.join(tmp, 'dateix.zpack'), indexFields: { e: ['at'] } } } as any);
+    const at = new Date('2026-01-01T00:00:00Z');
+    await db.insert('e', { at, k: 'a' });
+    expect((await db.select('e', { at })).map((r: any) => r.k)).toEqual(['a']);
+    expect(await db.delete('e', { at })).toBe(1);
+    await db.close();
+  });
+});
+
+(livePg ? describe : describe.skip)('Postgres column types (live)', () => {
+  const open = () => createDatabase({ adapter: 'postgres', config: {
+    host: process.env.PG_HOST, port: Number(process.env.PG_PORT), username: process.env.PG_USER,
+    password: process.env.PG_PASSWORD, database: process.env.PG_DB } });
+  it('a projection does not fix a column type; the first written value does', async () => {
+    const db = open(), t = 'reg_pgty_' + Date.now();
+    await db.select(t, {}, { fields: ['score'] });
+    await db.insert(t, { score: 10 });
+    await db.increment(t, { score: 5 }, {});
+    expect((await db.selectOne(t, {})).score).toBe(15);
+    await db.close();
+  });
+  it('a filter operand does not retype a null-only column', async () => {
+    const db = open(), t = 'reg_pgfl_' + Date.now();
+    await db.insert(t, { code: null });
+    await db.count(t, { code: { $gte: 0 } });
+    await db.insert(t, { code: 'ABC' });
+    expect(await db.count(t, { code: 'ABC' })).toBe(1);
     await db.close();
   });
 });

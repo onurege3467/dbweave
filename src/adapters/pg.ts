@@ -74,7 +74,6 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
     const keys = Object.keys(data);
-    if (this._untyped.size && this._txHooks === null) await this._retype(table, data);
     let missing = this._schema.missing(table, keys);
     if (missing && !missing.length) return;
     if (!missing) {
@@ -103,6 +102,7 @@ export class PostgreSQLDatabase extends IDatabase {
 
   /** Gives a null-sampled column the type of its first real value, while it still holds no value. */
   private async _retype(table: string, data: any): Promise<void> {
+    if (!this._untyped.size || this._txHooks !== null) return;
     for (const k of Object.keys(data)) {
       const id = table + '\0' + k, type = this._getColumnType(data[k]);
       if (!this._untyped.has(id) || type === 'TEXT') continue;
@@ -117,6 +117,7 @@ export class PostgreSQLDatabase extends IDatabase {
   async insert(table: string, data: Record<string, any>): Promise<any> {
     await this.runHooks('beforeInsert', table, data);
     const id = await this._execute('insert', table, async () => {
+      await this._retype(table, data);
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO ${qi(table)} (${keys.map(k => `${qi(k)}`).join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING "_id"`;
@@ -130,6 +131,7 @@ export class PostgreSQLDatabase extends IDatabase {
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
+      await this._retype(table, data); // written values only, never filter samples
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const dataKeys = Object.keys(data);
       const set = dataKeys.map((k, i) => `${qi(k)} = $${i + 1}`).join(",");
@@ -196,6 +198,7 @@ export class PostgreSQLDatabase extends IDatabase {
     const { sample } = await this.prepareBulk(table, dataArray);
     const inserted: any[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
+      await this._retype(table, sample);
       await this.ensureTable(table, sample);
       // Runs of consecutive rows with the same own columns share one INSERT (input order is kept).
       // An omitted column keeps its database default; an explicit undefined is NULL, except _id,
