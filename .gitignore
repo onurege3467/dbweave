@@ -5,3 +5,4 @@ dist/
 coverage/
 test.sqlite*
 test_db.*
+.fast/

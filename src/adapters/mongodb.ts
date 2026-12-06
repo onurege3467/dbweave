@@ -1,11 +1,14 @@
 import { IDatabase } from '../core/IDatabase';
-import { MongoClient, Db, ObjectId } from "mongodb";
+import { MongoClient, Db, ObjectId, ClientSession } from "mongodb";
 import { MongoDBConfig } from '../core/types';
+import { toMongo, sortKeys, fieldList, SelectOptions } from '../core/query';
 
 export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
   private db: Db | null = null;
   private _ready: Promise<void>;
+  /** The transaction's session inside `transaction()`, undefined outside. */
+  private _session: ClientSession | undefined = undefined;
 
   constructor(config: MongoDBConfig) {
     super();
@@ -32,7 +35,7 @@ export class MongoDBDatabase extends IDatabase {
   async insert(collection: string, data: any): Promise<string> {
     await this.runHooks('beforeInsert', collection, data);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).insertOne(data);
+      const res = await this.db!.collection(collection).insertOne(data, { session: this._session });
       const newId = res.insertedId.toString();
       const finalData = { _id: newId, ...data };
       await this.runHooks('afterInsert', collection, finalData);
@@ -44,7 +47,7 @@ export class MongoDBDatabase extends IDatabase {
     await this.runHooks('beforeUpdate', collection, { data, where });
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data });
+      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data }, { session: this._session });
       return res.modifiedCount;
     });
   }
@@ -53,26 +56,51 @@ export class MongoDBDatabase extends IDatabase {
     await this.runHooks('beforeDelete', collection, where);
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).deleteMany(formattedWhere);
+      const res = await this.db!.collection(collection).deleteMany(formattedWhere, { session: this._session });
       return res.deletedCount;
     });
   }
 
-  async select<T = any>(collection: string, where: any = {}): Promise<T[]> {
+  async select<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T[]> {
     const formattedWhere = this._formatQuery(where);
+    const findOptions = this._findOptions(options);
+    if (findOptions.limit === 0) return []; // MongoDB reads limit 0 as "no limit"
     return this._execute(async () => {
-      const docs = await this.db!.collection(collection).find(formattedWhere).toArray();
+      const docs = await this.db!.collection(collection).find(formattedWhere, { ...findOptions, session: this._session }).toArray();
       return docs.map(doc => this._serialize(doc)) as T[];
     });
   }
 
-  async selectOne<T = any>(collection: string, where: any = {}): Promise<T | null> {
-    const formattedWhere = this._formatQuery(where);
-    return this._execute(async () => {
-      const doc = await this.db!.collection(collection).findOne(formattedWhere);
-      return doc ? this._serialize(doc) as T : null;
-    });
+
+  async selectOne<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T | null> {
+    const [doc] = await this.select<T>(collection, where, { ...options, limit: 1 });
+    return doc ?? null;
   }
+
+  async count(collection: string, where: any = {}): Promise<number> {
+    const formattedWhere = this._formatQuery(where);
+    return this._execute(() => this.db!.collection(collection).countDocuments(formattedWhere, { session: this._session }));
+  }
+
+  private _findOptions(options?: SelectOptions): Record<string, any> {
+    if (!options) return {};
+    const out: Record<string, any> = {};
+    const keys = sortKeys(options);
+    if (keys.length) out.sort = Object.fromEntries(keys.map(([f, d]) => [f, d === 'asc' ? 1 : -1]));
+    for (const k of ['limit', 'offset'] as const) {
+      const v = options[k];
+      if (v !== undefined && (!Number.isInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
+    }
+    if (options.limit !== undefined) out.limit = options.limit;
+    if (options.offset) out.skip = options.offset;
+    const fields = fieldList(options);
+    if (fields) {
+      out.projection = Object.fromEntries(fields.map(f => [f, 1]));
+      if (!fields.includes('_id')) out.projection._id = 0;
+    }
+    return out;
+  }
+
 
   async set(collection: string, data: any, where: any): Promise<any> {
     const ex = await this.selectOne(collection, where);
@@ -83,7 +111,7 @@ export class MongoDBDatabase extends IDatabase {
     if (!dataArray.length) return 0;
     await this.prepareBulk(collection, dataArray);
     const count = await this._execute(async () => {
-      const res = await this.db!.collection(collection).insertMany(dataArray);
+      const res = await this.db!.collection(collection).insertMany(dataArray, { session: this._session });
       return res.insertedCount;
     });
     await this.finishBulk(collection, dataArray);
@@ -93,7 +121,7 @@ export class MongoDBDatabase extends IDatabase {
   async increment(collection: string, incs: Record<string, number>, where: any = {}): Promise<number> {
     const formattedWhere = this._formatQuery(where);
     return this._execute(async () => {
-      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $inc: incs });
+      const res = await this.db!.collection(collection).updateMany(formattedWhere, { $inc: incs }, { session: this._session });
       return res.modifiedCount;
     });
   }
@@ -104,24 +132,35 @@ export class MongoDBDatabase extends IDatabase {
     return this.increment(collection, incs, where);
   }
 
+  /** A session transaction. MongoDB needs a replica set (or sharded cluster) for this. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    await this._ready;
+    const session = this.client.startSession();
+    const tx = this.txView({ _session: session });
+    let res: R;
+    try {
+      session.startTransaction();
+      res = await this.runTx(tx, fn, () => session.commitTransaction(), () => session.abortTransaction().catch(() => {}));
+    } finally {
+      await session.endSession();
+    }
+    await this.afterCommit(tx);
+    return res;
+  }
+
   async close(): Promise<void> {
     if (this.client) await this.client.close();
   }
 
   // Helper: _id handling and query formatting
   private _formatQuery(where: any): any {
-    if (!where) return {};
-    const query: any = { ...where };
-    if (query._id && typeof query._id === 'string' && ObjectId.isValid(query._id)) {
-      query._id = new ObjectId(query._id);
-    }
-    return query;
+    return toMongo(where, v => (typeof v === 'string' && ObjectId.isValid(v) ? new ObjectId(v) : v));
   }
 
   private _serialize(doc: any): any {
     if (!doc) return doc;
+    if (doc._id === undefined) return doc; // projected without _id
     const { _id, ...rest } = doc;
-    // _id'yi string olarak döndür, dbweave standardı
     return { _id: _id.toString(), ...rest };
   }
 }

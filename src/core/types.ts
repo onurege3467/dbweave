@@ -26,6 +26,8 @@ export interface SQLiteConfig extends FileConfig {
 export interface MongoDBConfig extends NetworkConfig {}
 export interface RedisConfig extends NetworkConfig {
   keyPrefix?: string;
+  /** Secondary indexes per table, e.g. `{ users: ['email', 'role'] }`. Used for `$eq` / `$in` lookups. */
+  indexes?: Record<string, string[]>;
 }
 
 export interface JsonConfig extends FileConfig {

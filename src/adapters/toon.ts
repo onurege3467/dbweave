@@ -4,6 +4,7 @@ import { writeFileSync, existsSync } from 'fs';
 import path from 'path';
 import { stringify, parse } from '../core/toonFormat';
 import { ToonConfig } from '../core/types';
+import { matcher, applyOptions, SelectOptions } from '../core/query';
 
 export class ToonDatabase extends IDatabase {
   private filePath: string;
@@ -14,6 +15,10 @@ export class ToonDatabase extends IDatabase {
   private saveDebounceTimeout: NodeJS.Timeout | null = null;
   private saveInterval: number;
   private initPromise: Promise<void>;
+  /** Set while a transaction runs: uncommitted data is never saved. */
+  private txActive = false;
+  /** The committed data while a transaction runs. */
+  private txSnap: Record<string, any[]> | null = null;
 
   constructor(config: ToonConfig) {
     super();
@@ -63,6 +68,8 @@ export class ToonDatabase extends IDatabase {
   }
 
   private _queueRequest<T>(operation: () => T): Promise<T> {
+    // A call that passed the gate just before a transaction opened must not write into it
+    if (this.txActive && this._txHooks === null) return this._gate().then(() => this._queueRequest(operation));
     return new Promise((resolve, reject) => {
       this.writeQueue.push({ operation, resolve, reject });
       this._processQueue();
@@ -93,32 +100,74 @@ export class ToonDatabase extends IDatabase {
     this.saveDebounceTimeout = setTimeout(() => this._saveNow(), this.saveInterval);
   }
 
-  private async _saveNow(): Promise<void> {
-    if (!this.isDirty) return;
+  /** Data handed to a write that has not finished yet (flushed synchronously on exit). */
+  private _pending: string | null = null;
+  /** Writes run one after another, so an older snapshot never lands after a newer one. */
+  private _saving: Promise<void> = Promise.resolve();
+
+  private _saveNow(): Promise<void> {
+    if (!this.isDirty || this.txActive) return this._saving;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
-    try {
-      await fs.writeFile(this.filePath, stringify(this.db));
-      this.isDirty = false;
-    } catch (error) {
-      console.error("ToonDB save error:", error);
-    }
+    let data: string;
+    try { data = stringify(this.db); } catch (error) { console.error("ToonDB save error:", error); return this._saving; }
+    // later writes mark it dirty again, so a change made while writing is never lost
+    this.isDirty = false;
+    this._pending = data;
+    this._saving = this._saving
+      .then(() => fs.writeFile(this.filePath, data))
+      .catch(error => { this.isDirty = true; console.error("ToonDB save error:", error); })
+      .finally(() => { if (this._pending === data) this._pending = null; });
+    return this._saving;
   }
 
   private flushSync(): void {
-    if (this.isDirty) {
-      try {
-        writeFileSync(this.filePath, stringify(this.db));
-        this.isDirty = false;
-      } catch (error) { }
-    }
+    // During a transaction only the committed snapshot may reach disk
+    const live = !this.txSnap && (this.isDirty || this._pending !== null);
+    try {
+      const data = this.txSnap ? stringify(this.txSnap) : live ? (this.isDirty ? stringify(this.db) : this._pending) : null;
+      if (data !== null) writeFileSync(this.filePath, data);
+      if (live) { this.isDirty = false; this._pending = null; }
+    } catch (error) { }
   }
 
-  async ensureTable(table: string): Promise<void> {
-    await this.initPromise;
+  /**
+   * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
+   * and nothing uncommitted reaches disk (an exit during it writes the last committed state).
+   * Use `tx` inside, never `db`.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    let tx!: this;
+    const res = await this.exclusive('initPromise', async open => {
+      const snap = structuredClone(this.db);
+      this.txSnap = snap;
+      this.txActive = true;
+      try {
+        tx = this.txView({ initPromise: open });
+        return await this.runTx(tx, fn, async () => {}, async () => {
+          this.db = snap;
+          this.isDirty = true;
+        });
+      } finally {
+        this.txActive = false;
+        this.txSnap = null;
+        if (this.isDirty) this._scheduleSave();
+      }
+    });
+    await this.afterCommit(tx);
+    return res;
+  }
+
+  /** Waits until no transaction other than the caller's own is open. */
+  private async _gate(): Promise<void> {
+    do await this.initPromise; while (this.txActive && this._txHooks === null);
+  }
+
+    async ensureTable(table: string): Promise<void> {
+    await this._gate();
     if (!Array.isArray(this.db[table])) {
       return this._queueRequest(() => {
-        this.db[table] = [];
+        if (!Array.isArray(this.db[table])) this.db[table] = [];
       });
     }
   }
@@ -146,8 +195,9 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         let affected = 0;
         const tableData = this._getTable(table);
+        const m = matcher(where);
         tableData.forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) {
+          if (m(row)) {
             Object.assign(row, data);
             affected++;
           }
@@ -165,9 +215,8 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         const tableData = this._getTable(table);
         const initial = tableData.length;
-        this.db[table] = tableData.filter(row =>
-          !Object.keys(where).every(k => String(row[k]) === String(where[k]))
-        );
+        const m = matcher(where);
+        this.db[table] = tableData.filter(row => !m(row));
         const affected = initial - this.db[table].length;
         this.runHooks('afterDelete', table, { affected });
         return affected;
@@ -175,24 +224,22 @@ export class ToonDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.initPromise;
+      await this._gate();
       const tableData = this._getTable(table);
-      const results = where && Object.keys(where).length > 0
-        ? tableData.filter(row => Object.keys(where).every(k => String(row[k]) === String(where[k])))
-        : tableData;
+      const results = applyOptions(tableData.filter(matcher(where)), options);
       return JSON.parse(JSON.stringify(results)) as T[];
     });
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    await this.initPromise;
+    await this._gate();
     await this.ensureTable(table);
     const ex = await this.selectOne(table, where);
     if (ex) {
@@ -208,16 +255,19 @@ export class ToonDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
     return this._execute('bulkInsert', table, async () => {
       if (!dataArray.length) return 0;
+      await this.prepareBulk(table, dataArray);
       await this.ensureTable(table);
-      return this._queueRequest(() => {
+      const rows = await this._queueRequest(() => {
         const tableData = this._getTable(table);
         let maxId = tableData.reduce((max, row) => (row._id > max ? row._id : max), 0);
-        dataArray.forEach(data => {
-          maxId++;
-          this.db[table].push({ _id: maxId, ...data });
+        return dataArray.map(data => {
+          const row = { _id: ++maxId, ...data };
+          this.db[table].push(row);
+          return row;
         });
-        return dataArray.length;
       });
+      await this.finishBulk(table, rows);
+      return rows.length;
     });
   }
 
@@ -227,8 +277,9 @@ export class ToonDatabase extends IDatabase {
       return this._queueRequest(() => {
         let affected = 0;
         const tableData = this._getTable(table);
+        const m = matcher(where);
         tableData.forEach(row => {
-          if (Object.keys(where).every(k => String(row[k]) === String(where[k]))) {
+          if (m(row)) {
             for (const [f, v] of Object.entries(incs)) row[f] = (Number(row[f]) || 0) + v;
             affected++;
           }

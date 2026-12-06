@@ -4,14 +4,33 @@ import fs from 'fs';
 import path from 'path';
 import { SQLiteConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
+import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
 /** Backtick-quoted identifier: unlike "x", an unknown name errors instead of becoming a string literal. */
 const qi = (id: string) => '`' + String(id).replace(/`/g, '``') + '`';
+
+/**
+ * A column read as a number, NULL when it is not one. Without regex in SQLite, decimal text is checked
+ * with GLOB: optional sign, digits with at most one dot, optional exponent (CAST alone turns 'abc' into 0).
+ */
+const sqliteNum = (c: string): string => {
+  const t = `trim(${c})`;
+  const u = `lower(CASE WHEN substr(${t}, 1, 1) IN ('+', '-') THEN substr(${t}, 2) ELSE ${t} END)`;
+  const v = `replace(replace(${u}, 'e+', 'e'), 'e-', 'e')`;
+  const ok = ["GLOB '*[0-9]*'", "NOT GLOB '*[^0-9.e]*'", "NOT GLOB '*.*.*'", "NOT GLOB '*e*e*'", "NOT GLOB '*e*.*'",
+    "NOT GLOB 'e*'", "NOT GLOB '.e*'", "NOT GLOB '*e'"].map(g => `${v} ${g}`).join(' AND ');
+  return `(CASE WHEN typeof(${c}) IN ('integer', 'real') THEN ${c} WHEN typeof(${c}) = 'text' AND ${ok} THEN CAST(${t} AS REAL) END)`;
+};
+
+/** Date text as releases before 1.0 wrote it (still matched by Date filters). */
+const legacyDate = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
 
 export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
   private _ready: Promise<void>;
   private _schema = new SchemaCache();
+  /** True while a transaction holds the connection. */
+  private _txOpen = false;
 
   constructor(config: SQLiteConfig) {
     super();
@@ -32,7 +51,8 @@ export class SQLiteDatabase extends IDatabase {
   }
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
-    await this._ready;
+    // re-check after waking: a transaction may have opened between the wait and this statement
+    do await this._ready; while (this._txOpen && this._txHooks === null);
     const start = Date.now();
     const res = await fn().catch(e => {
       // Table changed outside dbweave: drop cached schema and retry once
@@ -44,7 +64,14 @@ export class SQLiteDatabase extends IDatabase {
     return res;
   }
 
+  /** Waits for any open transaction first, unless called through that transaction's own view. */
   async query(sql: string, params: any[] = []): Promise<any> {
+    while (this._txOpen && this._txHooks === null) await this._ready;
+    return this._raw(sql, params);
+  }
+
+  /** Runs a statement right away (transaction control only). */
+  private _raw(sql: string, params: any[] = []): Promise<any> {
     return new Promise((resolve, reject) => {
       const s = sql.trim().toUpperCase();
       if (s.startsWith('SELECT') || s.startsWith('PRAGMA')) {
@@ -53,6 +80,24 @@ export class SQLiteDatabase extends IDatabase {
         this.db.run(sql, params, function (err) { err ? reject(err) : resolve({ changes: this.changes, lastID: this.lastID }); });
       }
     });
+  }
+
+  /** One connection: other operations wait until the transaction ends. Use `tx` inside, never `db`. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    let tx!: this;
+    const res = await this.exclusive('_ready', async open => {
+      this._txOpen = true;
+      try {
+        await this._raw('BEGIN IMMEDIATE');
+        tx = this.txView({ _ready: open });
+        return await this.runTx(tx, fn, () => this._raw('COMMIT'), () => {
+          this._schema = new SchemaCache(); // DDL is transactional here: tables or columns it created are gone
+          return this._raw('ROLLBACK').catch(() => {});
+        });
+      } finally { this._txOpen = false; }
+    });
+    await this.afterCommit(tx);
+    return res;
   }
 
   async ensureTable(table: string, data: any = {}): Promise<void> {
@@ -84,7 +129,7 @@ export class SQLiteDatabase extends IDatabase {
       await this.ensureTable(table, data);
       const keys = Object.keys(data);
       const sql = `INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`;
-      const res = await this.query(sql, Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v));
+      const res = await this.query(sql, Object.values(data).map(v => this._serializeValue(v)));
       return res.lastID;
     });
     await this.runHooks('afterInsert', table, { _id: id, ...data });
@@ -94,11 +139,11 @@ export class SQLiteDatabase extends IDatabase {
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
     return this._execute('update', table, async () => {
-      await this.ensureTable(table, { ...data, ...where });
+      await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(',');
       const { whereClause, values: whereValues } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
-      const res = await this.query(sql, [...Object.values(data).map(v => typeof v === 'object' ? JSON.stringify(v) : v), ...whereValues]);
+      const res = await this.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...whereValues]);
       return res.changes;
     });
   }
@@ -106,7 +151,7 @@ export class SQLiteDatabase extends IDatabase {
   async delete(table: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
     return this._execute('delete', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const res = await this.query(sql, values);
@@ -114,11 +159,11 @@ export class SQLiteDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: any = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.ensureTable(table, where || {});
+      await this.ensureTable(table, { ...optionFields(options), ...sampleOf(where) });
       const { whereClause, values } = this._buildWhereClause(where);
-      const rows = await this.query(`SELECT * FROM ${qi(table)} ${whereClause}`, values);
+      const rows = await this.query(`SELECT ${sqlColumns(options, this._dialect)} FROM ${qi(table)} ${whereClause}${sqlTail(options, this._dialect)}`, values);
       return rows.map((r: any) => {
         const nr: any = {};
         for (const k in r) { try { nr[k] = JSON.parse(r[k]); } catch { nr[k] = r[k]; } }
@@ -127,10 +172,19 @@ export class SQLiteDatabase extends IDatabase {
     });
   }
 
-  async selectOne<T = any>(table: string, where: any = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this._execute('count', table, async () => {
+      await this.ensureTable(table, sampleOf(where));
+      const { whereClause, values } = this._buildWhereClause(where);
+      const rows = await this.query(`SELECT COUNT(*) AS n FROM ${qi(table)} ${whereClause}`, values);
+      return Number(rows[0].n);
+    });
+  }
+
 
   async set(table: string, data: any, where: any): Promise<any> {
     const ex = await this.selectOne(table, where);
@@ -139,10 +193,21 @@ export class SQLiteDatabase extends IDatabase {
 
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    const { keys, sample } = await this.prepareBulk(table, dataArray);
-    const count = await this._execute('bulkInsert', table, async () => {
+    // beforeInsert hooks run first, outside the gate, so they may use the database
+    const prep = await this.prepareBulk(table, dataArray);
+    // One connection: alone, a batch runs as its own transaction so no other statement can join it
+    const count = this._txHooks === null
+      ? await this.transaction<number>(tx => (tx as any)._bulkWrite(table, dataArray, prep))
+      : await this._bulkWrite(table, dataArray, prep);
+    await this.finishBulk(table, dataArray); // after commit when standalone
+    return count;
+  }
+
+  private async _bulkWrite(table: string, dataArray: any[], { keys, sample }: { keys: string[]; sample: Record<string, any> }): Promise<number> {
+    return this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
-      await this.query('BEGIN TRANSACTION');
+      // A savepoint works both alone and inside a transaction
+      await this.query('SAVEPOINT dbweave_bulk');
       try {
         await new Promise<void>((resolve, reject) => {
           let firstError: any = null;
@@ -150,7 +215,7 @@ export class SQLiteDatabase extends IDatabase {
           // A failed prepare never calls the run/finalize callbacks, so reject right here
           const stmt = this.db.prepare(`INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, e => e && reject(e));
           try {
-            for (const d of dataArray) stmt.run(keys.map(k => { const v = ownValue(d, k); return v !== null && typeof v === 'object' ? JSON.stringify(v) : v; }), keep);
+            for (const d of dataArray) stmt.run(keys.map(k => this._serializeValue(ownValue(d, k))), keep);
           } catch (e) {
             keep(e); // e.g. JSON.stringify on a circular value; stop queuing rows
           } finally {
@@ -159,20 +224,19 @@ export class SQLiteDatabase extends IDatabase {
             stmt.finalize(e => { keep(e); firstError ? reject(firstError) : resolve(); });
           }
         });
-        await this.query('COMMIT');
+        await this.query('RELEASE dbweave_bulk');
         return dataArray.length;
       } catch (error) {
-        await this.query('ROLLBACK').catch(() => {});
+        await this.query('ROLLBACK TO dbweave_bulk').catch(() => {});
+        await this.query('RELEASE dbweave_bulk').catch(() => {});
         throw error;
       }
     });
-    await this.finishBulk(table, dataArray);
-    return count;
   }
 
   async increment(table: string, incs: any, where: any): Promise<number> {
     return this._execute('increment', table, async () => {
-      await this.ensureTable(table, where);
+      await this.ensureTable(table, sampleOf(where));
       const set = Object.keys(incs).map(f => `${qi(f)} = CAST(${qi(f)} AS NUMERIC) + ?`);
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
@@ -196,20 +260,18 @@ export class SQLiteDatabase extends IDatabase {
   }
 
   private _serializeValue(v: any): any {
-    if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
+    if (v === undefined) return null;
+    if (v instanceof Date) return v.toISOString(); // full UTC ISO, as every other adapter stores it
     return (typeof v === 'object' && v !== null) ? JSON.stringify(v) : v;
   }
 
+  private readonly _dialect: SqlDialect = { id: qi, param: () => '?', value: v => this._serializeValue(v), num: sqliteNum, noLimit: '-1', legacyDate };
+
   private _buildWhereClause(where: Record<string, any> | null): { whereClause: string; values: any[] } {
-    if (!where) return { whereClause: '', values: [] };
-    const safeWhere = where as Record<string, any>;
-    const keys = Object.keys(safeWhere);
-    if (!keys.length) return { whereClause: '', values: [] };
-    return {
-      whereClause: 'WHERE ' + keys.map(k => `${qi(k)} = ?`).join(' AND '),
-      values: keys.map(k => this._serializeValue(safeWhere[k]))
-    };
+    const { clause, values } = toSql(where, this._dialect);
+    return { whereClause: clause, values };
   }
+
 }
 
 export default SQLiteDatabase;

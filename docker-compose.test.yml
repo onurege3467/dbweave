@@ -12,8 +12,10 @@ services:
     healthcheck: { test: ["CMD", "pg_isready", "-U", "dbweave"], interval: 2s, retries: 60 }
   mongo:
     image: mongo:7
+    # single-node replica set: transactions need one
+    command: ["--replSet", "rs0", "--bind_ip_all"]
     ports: ["27018:27017"]
-    healthcheck: { test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ping:1})"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; db.hello().isWritablePrimary || quit(1)"], interval: 2s, retries: 60 }
   redis:
     image: redis:7-alpine
     ports: ["6380:6379"]

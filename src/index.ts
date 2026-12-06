@@ -53,8 +53,12 @@ export function createDatabase(options: DatabaseOptions): IDatabase {
 
 export { IDatabase, MigrationManager, DataSeeder, CacheWrapper };
 export { ZPackDatabase } from './adapters/zpack';
+export type { RedisDatabase } from './adapters/redis';
 export { stringify as toonStringify, parse as toonParse } from './core/toonFormat';
 export * from './core/types';
+export type { Where, SelectOptions, SortDirection, Operator } from './core/query';
+export { Table } from './core/table';
+export type { WhereOf, FieldOps, TypedSelectOptions, InsertOf, NumericKeys, NumericPatch } from './core/table';
 export type { HookType, HookFunction } from './core/IDatabase';
 export type { SeederField, SeederSchema } from './core/seeder';
 export default createDatabase;

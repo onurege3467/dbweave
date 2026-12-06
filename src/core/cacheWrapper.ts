@@ -2,6 +2,7 @@ import { IDatabase, HookType, HookFunction } from './IDatabase';
 import { LRUCache } from 'lru-cache';
 import type { RedisClientType } from 'redis';
 import { telemetry } from './telemetry';
+import type { SelectOptions } from './query';
 
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
@@ -12,6 +13,8 @@ export class CacheWrapper extends IDatabase {
   private ttl: number = 300;
   private keyPrefix: string = 'db_cache:';
   private cache: LRUCache<string, any> | null = null;
+  /** Bumped on every clear: a read that started before one must not cache its (maybe stale) result. */
+  private epoch = 0;
 
   constructor(databaseInstance: IDatabase, options: any = {}) {
     super();
@@ -82,12 +85,13 @@ export class CacheWrapper extends IDatabase {
     return this.tableCaches[table];
   }
 
-  private _generateKey(table: string, where: Record<string, any> | null): string {
+  /** `table:kind:where`: every read kind of a table shares the `table:` namespace that clears match. */
+  private _generateKey(table: string, kind: 'all' | 'one', where: Record<string, any> | null): string {
     const sortedWhere = where ? Object.keys(where).sort().reduce((acc: any, key) => {
       acc[key] = where[key];
       return acc;
     }, {}) : {};
-    const key = `${table}:${JSON.stringify(sortedWhere)}`;
+    const key = `${table}:${kind}:${JSON.stringify(sortedWhere)}`;
     return this.cacheType === 'redis' ? `${this.keyPrefix}${key}` : key;
   }
 
@@ -127,6 +131,7 @@ export class CacheWrapper extends IDatabase {
   }
 
   private async _clearCache(table: string): Promise<void> {
+    this.epoch++;
     if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
       try {
         const keys = await this.redisClient.keys(`${this.keyPrefix}${table}:*`);
@@ -138,33 +143,58 @@ export class CacheWrapper extends IDatabase {
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  /** Runs on the wrapped adapter (reads inside bypass the cache); tables written to are cleared after commit. */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    const touched = new Set<string>();
+    const writes = new Set(['insert', 'update', 'set', 'delete', 'bulkInsert', 'increment', 'decrement']);
+    // Tracks the tables a transaction view writes to, nested transactions included
+    const track = (tx: IDatabase): IDatabase => new Proxy(tx, {
+      get: (t, k, r) => {
+        const v = Reflect.get(t, k, r);
+        if (k === 'transaction') return (f: (tx: IDatabase) => Promise<any>) => v.call(t, (inner: IDatabase) => f(track(inner)));
+        return typeof k === 'string' && writes.has(k) ? (table: string, ...a: any[]) => (touched.add(table), v.call(t, table, ...a)) : v;
+      },
+    });
+    const clear = async () => { for (const t of touched) await this._clearCache(t); };
+    try {
+      // cleared once committed, before the adapter runs the held after* hooks
+      return await this.db.transaction(tx => { (tx as any)._onCommit?.push(clear); return fn(track(tx)); });
+    } finally {
+      await clear(); // also after a rollback or a failing after* hook (the writes may already be committed)
+    }
+  }
+
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, where);
+    const key = this._generateKey(table, 'all', where) + (options ? ':' + JSON.stringify(options) : '');
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
-    const start = Date.now();
-    data = await this.db.select(table, where);
+    const start = Date.now(), epoch = this.epoch;
+    data = await this.db.select(table, where, options);
     (this.db as any).recordMetric?.('select', table, Date.now() - start);
 
-    if (data !== null && data !== undefined) await this._setCacheValue(cache, key, data, table);
+    if (data !== null && data !== undefined && epoch === this.epoch) await this._setCacheValue(cache, key, data, table);
     return data;
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table + '_one', where);
+    const key = this._generateKey(table, 'one', where) + (options ? ':' + JSON.stringify(options) : '');
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
-    const start = Date.now();
-    data = await this.db.selectOne(table, where);
+    const start = Date.now(), epoch = this.epoch;
+    data = await this.db.selectOne(table, where, options);
     (this.db as any).recordMetric?.('selectOne', table, Date.now() - start);
 
-    if (data !== null && data !== undefined) await this._setCacheValue(cache, key, data, table);
+    if (data !== null && data !== undefined && epoch === this.epoch) await this._setCacheValue(cache, key, data, table);
     return data;
   }
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this.db.count(table, where);
+  }
+
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
     const start = Date.now();

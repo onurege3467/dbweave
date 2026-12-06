@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import { writeFileSync } from 'fs';
 import path from 'path';
 import { JsonConfig } from '../core/types';
+import { matcher, applyOptions, SelectOptions } from '../core/query';
 
 export class JsonDatabase extends IDatabase {
   private filePath: string;
@@ -15,6 +16,10 @@ export class JsonDatabase extends IDatabase {
   private initPromise: Promise<void>;
   private maxIds = new Map<string, number>();
   private pretty: boolean;
+  /** Set while a transaction runs: uncommitted data is never saved. */
+  private txActive = false;
+  /** The committed data while a transaction runs. */
+  private txSnap: Record<string, any[]> | null = null;
 
   constructor(config: JsonConfig) {
     super();
@@ -74,16 +79,13 @@ export class JsonDatabase extends IDatabase {
     return next;
   }
 
-  private _serialize(): string {
-    return this.pretty ? JSON.stringify(this.db, null, 2) : JSON.stringify(this.db);
-  }
-
-  private _matches(row: any, where: Record<string, any>, keys: string[]): boolean {
-    for (const k of keys) if (String(row[k]) !== String(where[k])) return false;
-    return true;
+  private _serialize(data: Record<string, any[]> = this.db): string {
+    return this.pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
   }
 
   private _queueRequest<T>(operation: () => T): Promise<T> {
+    // A call that passed the gate just before a transaction opened must not write into it
+    if (this.txActive && this._txHooks === null) return this._gate().then(() => this._queueRequest(operation));
     return new Promise((resolve, reject) => {
       this.writeQueue.push({ operation, resolve, reject });
       this._processQueue();
@@ -109,21 +111,74 @@ export class JsonDatabase extends IDatabase {
     this.saveDebounceTimeout = setTimeout(() => this._saveNow(), this.saveInterval);
   }
 
-  private async _saveNow(): Promise<void> {
-    if (!this.isDirty) return;
+  /** Data handed to a write that has not finished yet (flushed synchronously on exit). */
+  private _pending: string | null = null;
+  /** Writes run one after another, so an older snapshot never lands after a newer one. */
+  private _saving: Promise<void> = Promise.resolve();
+
+  private _saveNow(): Promise<void> {
+    if (!this.isDirty || this.txActive) return this._saving;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
-    try { await fs.writeFile(this.filePath, this._serialize()); this.isDirty = false; }
-    catch (error) { console.error("JsonDB save error:", error); }
+    let data: string;
+    try { data = this._serialize(); } catch (error) { console.error("JsonDB save error:", error); return this._saving; }
+    // later writes mark it dirty again, so a change made while writing is never lost
+    this.isDirty = false;
+    this._pending = data;
+    this._saving = this._saving
+      .then(() => fs.writeFile(this.filePath, data))
+      .catch(error => { this.isDirty = true; console.error("JsonDB save error:", error); })
+      .finally(() => { if (this._pending === data) this._pending = null; });
+    return this._saving;
   }
 
   private flushSync(): void {
-    if (this.isDirty) { try { writeFileSync(this.filePath, this._serialize()); this.isDirty = false; } catch (error) { } }
+    // During a transaction only the committed snapshot may reach disk
+    const live = !this.txSnap && (this.isDirty || this._pending !== null);
+    try {
+      const data = this.txSnap ? this._serialize(this.txSnap) : live ? (this.isDirty ? this._serialize() : this._pending) : null;
+      if (data !== null) writeFileSync(this.filePath, data);
+      if (live) { this.isDirty = false; this._pending = null; }
+    } catch (error) { }
   }
 
-  async ensureTable(table: string): Promise<void> {
-    await this.initPromise;
-    if (!this.db[table]) { return this._queueRequest(() => { this.db[table] = []; }); }
+  /**
+   * Snapshot / restore over the in-memory data. Other operations wait until the transaction ends,
+   * and nothing uncommitted reaches disk (an exit during it writes the last committed state).
+   * Use `tx` inside, never `db`.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    let tx!: this;
+    const res = await this.exclusive('initPromise', async open => {
+      const snap = structuredClone(this.db);
+      const ids = new Map(this.maxIds);
+      this.txSnap = snap;
+      this.txActive = true;
+      try {
+        tx = this.txView({ initPromise: open });
+        return await this.runTx(tx, fn, async () => {}, async () => {
+          this.db = snap;
+          this.maxIds = ids;
+          this.isDirty = true;
+        });
+      } finally {
+        this.txActive = false;
+        this.txSnap = null;
+        if (this.isDirty) this._scheduleSave();
+      }
+    });
+    await this.afterCommit(tx);
+    return res;
+  }
+
+  /** Waits until no transaction other than the caller's own is open. */
+  private async _gate(): Promise<void> {
+    do await this.initPromise; while (this.txActive && this._txHooks === null);
+  }
+
+    async ensureTable(table: string): Promise<void> {
+    await this._gate();
+    if (!this.db[table]) { return this._queueRequest(() => { if (!this.db[table]) this.db[table] = []; }); }
   }
 
   async insert(table: string, data: Record<string, any>): Promise<number> {
@@ -147,8 +202,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        const keys = Object.keys(where);
-        for (const row of this.db[table]) if (this._matches(row, where, keys)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
+        const m = matcher(where);
+        for (const row of this.db[table]) if (m(row)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
         this.runHooks('afterUpdate', table, { affected });
         return affected;
       });
@@ -161,8 +216,8 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         const initial = this.db[table].length;
-        const keys = Object.keys(where);
-        this.db[table] = this.db[table].filter(row => !this._matches(row, where, keys));
+        const m = matcher(where);
+        this.db[table] = this.db[table].filter(row => !m(row));
         const affected = initial - this.db[table].length;
         this.runHooks('afterDelete', table, { affected });
         return affected;
@@ -170,25 +225,30 @@ export class JsonDatabase extends IDatabase {
     });
   }
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     return this._execute('select', table, async () => {
-      await this.initPromise;
-      const rows = this.db[table] || [];
-      const keys = where ? Object.keys(where) : [];
-      const results = keys.length ? rows.filter(row => this._matches(row, where!, keys)) : rows;
-      return structuredClone(results) as T[];
+      await this._gate();
+      const rows = (this.db[table] || []).filter(matcher(where));
+      return structuredClone(applyOptions(rows, options)) as T[];
     });
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
+
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     return this._execute('selectOne', table, async () => {
-      await this.initPromise;
+      await this._gate();
       const rows = this.db[table] || [];
-      const keys = where ? Object.keys(where) : [];
-      const row = keys.length ? rows.find(r => this._matches(r, where!, keys)) : rows[0];
+      const m = matcher(where);
+      const row = options ? applyOptions(rows.filter(m), { ...options, limit: 1 })[0] : rows.find(m);
       return row ? structuredClone(row) as T : null;
     });
   }
+
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    await this._gate();
+    return (this.db[table] || []).filter(matcher(where)).length;
+  }
+
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
     const ex = await this.selectOne(table, where);
@@ -232,9 +292,9 @@ export class JsonDatabase extends IDatabase {
       await this.ensureTable(table);
       return this._queueRequest(() => {
         let affected = 0;
-        const keys = Object.keys(where);
+        const m = matcher(where);
         for (const row of this.db[table]) {
-          if (this._matches(row, where, keys)) {
+          if (m(row)) {
             for (const f in incs) row[f] = (Number(row[f]) || 0) + incs[f];
             this._seenId(table, row._id);
             affected++;

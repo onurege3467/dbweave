@@ -4,11 +4,25 @@
   "description": "One API for JSON, SQLite, MySQL, PostgreSQL, MongoDB, Redis and binary file storage, with caching, hooks, migrations and a CLI.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "dbweave": "./dist/cli/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/esm.js",
+    "smoke": "node scripts/smoke.mjs",
     "test": "jest",
     "prepublishOnly": "npm run build && npm test",
     "db:up": "docker compose -f docker-compose.test.yml up -d --wait",

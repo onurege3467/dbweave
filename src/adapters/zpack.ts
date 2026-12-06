@@ -4,10 +4,13 @@ const fsp = fs.promises;
 import path from 'path';
 import zlib from 'zlib';
 import { ZPackConfig } from '../core/types';
+import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
 /**
  * ZPackDatabase: Low-level Binary Storage
  */
+interface ZPackSnapshot { fileSize: bigint; contentEnd: bigint; nextId: number; index: Map<number, bigint>; deleted: Set<number> }
+
 export class ZPackDatabase {
   public filePath: string;
   private fd: fs.promises.FileHandle | null = null;
@@ -38,6 +41,7 @@ export class ZPackDatabase {
         this.fd = await fsp.open(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT);
       } else throw err;
     }
+    await this._recover();
     const stat = await this.fd.stat();
     this.fileSize = BigInt(stat.size);
     this._contentEnd = this.fileSize;
@@ -60,6 +64,8 @@ export class ZPackDatabase {
   async vacuum(): Promise<void> {
     this._ensureOpen();
     return this._enqueue(async () => {
+      // vacuum replaces the file a rollback would truncate
+      if (this._inTx) throw new Error('ZPack: vacuum is not allowed during a transaction');
       const tempPath = this.filePath + ".tmp";
       const tempDb = new ZPackDatabase(tempPath, { autoFlush: false, compression: this._compression });
       await tempDb.open();
@@ -168,9 +174,86 @@ export class ZPackDatabase {
 
   keys(): number[] { return Array.from(this.index.keys()); }
 
+  /** Undo marker: while it exists, the file's committed length is the number it holds. */
+  private get _txPath(): string { return this.filePath + '.tx'; }
+  private _inTx = false;
+
+  /**
+   * Starts a transaction. Every write (footer included) appends at fileSize, so truncating to the
+   * length recorded here undoes it. The length is synced to disk first, so a crash before commit
+   * is rolled back on the next open.
+   */
+  begin(): Promise<ZPackSnapshot> {
+    return this._enqueue(async () => {
+      this._ensureOpen();
+      const fh = await fsp.open(this._txPath, 'w');
+      try { await fh.writeFile(String(this.fileSize)); await fh.sync(); } finally { await fh.close(); }
+      try { await this._syncDir(); } // the marker's directory entry is durable before any data write
+      catch (e) { await this._dropMarker().catch(() => {}); throw e; } // never leave a marker behind that later writes do not honor
+      this._inTx = true;
+      return {
+        fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
+        index: new Map(this.index), deleted: new Set(this.deleted),
+      };
+    });
+  }
+
+  /** Makes the transaction's writes durable, then drops the undo marker. */
+  commit(): Promise<void> {
+    return this._enqueue(async () => {
+      // a current footer, so the next open finds the committed rows even without close()
+      await this._internalWriteFooter();
+      await this.fd!.sync();
+      await this._dropMarker();
+    });
+  }
+
+  rollback(s: ZPackSnapshot): Promise<void> {
+    return this._enqueue(async () => {
+      await this.fd!.truncate(Number(s.fileSize));
+      await this.fd!.sync();
+      this.fileSize = s.fileSize; this._contentEnd = s.contentEnd; this._nextId = s.nextId;
+      this.index = new Map(s.index); this.deleted = new Set(s.deleted);
+      await this._dropMarker();
+    });
+  }
+
+  /**
+   * Removes the undo marker. If that fails, the instance refuses writes: a stale marker would make
+   * the next open truncate rows written after it.
+   */
+  private async _dropMarker(): Promise<void> {
+    try { await fsp.unlink(this._txPath); }
+    catch (e: any) { if (e.code !== 'ENOENT') { this._staleMarker = true; throw e; } }
+    await this._syncDir();
+    this._inTx = false;
+  }
+  private _staleMarker = false;
+
+  /**
+   * Syncs the directory so the marker's creation or removal survives a crash. Where directories
+   * cannot be synced (e.g. Windows) this is skipped, and crash safety is only as good as the OS's.
+   */
+  private async _syncDir(): Promise<void> {
+    let d: fs.promises.FileHandle | undefined;
+    try { d = await fsp.open(path.dirname(this.filePath), 'r'); await d.sync(); }
+    catch (e: any) { if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF', 'EACCES'].includes(e.code)) throw e; }
+    finally { await d?.close(); }
+  }
+
+  /** After a crash inside a transaction: cut the file back to its committed length. */
+  private async _recover(): Promise<void> {
+    let raw: string;
+    try { raw = await fsp.readFile(this._txPath, 'utf8'); } catch (e: any) { if (e.code === 'ENOENT') return; throw e; }
+    const len = /^\d+$/.test(raw) ? BigInt(raw) : null;
+    if (len !== null && len < BigInt((await this.fd!.stat()).size)) { await this.fd!.truncate(Number(len)); await this.fd!.sync(); }
+    await fsp.unlink(this._txPath);
+  }
+
   private _ensureOpen(): void {
     if (!this.fd) throw new Error("ZPackDatabase: önce 'open()' çağrılmalı.");
     if (this._closed) throw new Error("ZPackDatabase: dosya kapalı.");
+    if (this._staleMarker) throw new Error(`ZPackDatabase: could not remove ${this._txPath}; remove it and reopen`);
   }
   private _enqueue<T>(taskFn: () => Promise<T>): Promise<T> {
     this._writeQueue = this._writeQueue.then(taskFn, taskFn);
@@ -330,6 +413,27 @@ export class ZPackAdapter extends IDatabase {
     this.initPromise = this._init();
   }
 
+  /**
+   * Writes go to the file, guarded by a synced undo marker: rollback (or the next open after a crash)
+   * truncates them away and restores the indexes. Other operations wait; use `tx` inside, never `db`.
+   */
+  async transaction<R>(fn: (tx: IDatabase) => Promise<R>): Promise<R> {
+    let tx!: this;
+    const res = await this.exclusive('_executing', async () => {
+      await this.initPromise;
+      // snapshot first: if it fails, no undo marker exists yet
+      const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary });
+      const file = await this.db.begin();
+      tx = this.txView({ _executing: Promise.resolve() });
+      return this.runTx(tx, fn, () => this.db.commit(), async () => {
+        try { await this.db.rollback(file); }
+        finally { Object.assign(this, state); } // the caches match the restored file even if cleanup failed
+      });
+    });
+    await this.afterCommit(tx);
+    return res;
+  }
+
   private async _init(): Promise<void> {
     await this.db.open();
     for (const physicalDocId of this.db.keys()) {
@@ -360,17 +464,19 @@ export class ZPackAdapter extends IDatabase {
   private async _rawSelect<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
     await this.ensureTable(table);
     if (where && Object.keys(where).length === 1) {
-      const [field, value] = Object.entries(where)[0];
-      const index = this.secondary.get(table)?.get(field);
+      const field = Object.keys(where)[0];
+      const value = plainEq(where, field);
+      const index = value != null ? this.secondary.get(table)?.get(field) : undefined;
       if (index) {
-        const matches = index.get(String(value));
+        const matches = index.get(ZPackAdapter._ixk(value));
         if (matches) {
+          const m = matcher(where); // same predicate as a scan
           const results: T[] = [];
           for (const logicalId of matches) {
             const physicalId = this.keyIndex.get(table)!.get(logicalId);
             if (physicalId !== undefined) {
               const doc = await this.db.get(Number(physicalId));
-              if (doc) results.push(doc as unknown as T);
+              if (doc && m(doc)) results.push(doc as unknown as T);
             }
           }
           return results;
@@ -379,6 +485,7 @@ export class ZPackAdapter extends IDatabase {
       }
     }
     const results: T[] = [];
+    const m = matcher(where);
     for (const [logicalId, physicalId] of this.keyIndex.get(table)!.entries()) {
       let row = this.rowCache.get(table)!.get(logicalId);
       if (!row) {
@@ -387,7 +494,7 @@ export class ZPackAdapter extends IDatabase {
         row = doc;
         this.rowCache.get(table)!.set(logicalId, row);
       }
-      if (this._matches(row, where)) results.push({ ...row } as unknown as T);
+      if (m(row)) results.push({ ...row } as unknown as T);
     }
     return results;
   }
@@ -401,6 +508,9 @@ export class ZPackAdapter extends IDatabase {
     }
   }
 
+  /** Index key of a value: Dates as ISO text, as they are stored and as the matcher compares them. */
+  private static _ixk(v: any): string { return v instanceof Date ? v.toISOString() : String(v); }
+
   private _updateSecondaryIndex(table: string, logicalId: number, data: any, oldData: any = null): void {
     const fields = this.indexedFields.get(table);
     if (!fields) return;
@@ -408,9 +518,10 @@ export class ZPackAdapter extends IDatabase {
     for (const field of fields) {
       if (!tableIndex.has(field)) tableIndex.set(field, new Map());
       const fieldMap = tableIndex.get(field)!;
-      if (oldData && oldData[field] !== undefined) fieldMap.get(String(oldData[field]))?.delete(logicalId);
-      if (data[field] !== undefined) {
-        const newVal = String(data[field]);
+      // null/missing is never indexed, so the text 'null' only finds rows that hold it
+      if (oldData && oldData[field] != null) fieldMap.get(ZPackAdapter._ixk(oldData[field]))?.delete(logicalId);
+      if (data[field] != null) {
+        const newVal = ZPackAdapter._ixk(data[field]);
         if (!fieldMap.has(newVal)) fieldMap.set(newVal, new Set());
         fieldMap.get(newVal)!.add(logicalId);
       }
@@ -420,24 +531,20 @@ export class ZPackAdapter extends IDatabase {
   private _coerce(table: string, data: any, id: number): Record<string, string> {
     const out: Record<string, string> = { t: table, _id: String(id) };
     for (const [k, v] of Object.entries(data || {})) {
-      if (k !== 't' && k !== '_id') out[k] = typeof v === 'string' ? v : JSON.stringify(v);
+      if (k === 't' || k === '_id' || v == null) continue; // null is stored as missing, never as the text 'null'
+      out[k] = typeof v === 'string' ? v : v instanceof Date ? v.toISOString() : JSON.stringify(v);
     }
     return out;
   }
 
-  private _matches(row: any, where: Record<string, any> | null): boolean {
-    if (!where || Object.keys(where).length === 0) return true;
-    return Object.entries(where).every(([k, v]) => String(row[k]) === String(v));
-  }
-
   // --- PUBLIC METHODS (With Queue) ---
 
-  async select<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
-    return this._execute(() => this._rawSelect<T>(table, where));
+  async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
+    return this._execute(async () => applyOptions(await this._rawSelect<T>(table, where), options));
   }
 
-  async selectOne<T = any>(table: string, where: Record<string, any> | null = null): Promise<T | null> {
-    const res = await this.select<T>(table, where);
+  async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
+    const res = await this.select<T>(table, where, { ...options, limit: 1 });
     return res[0] || null;
   }
 
