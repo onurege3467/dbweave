@@ -49,6 +49,7 @@ export class MySQLDatabase extends IDatabase {
         reject(error);
       }
     });
+    this._connectionPromise.catch(() => {}); // surfaced through operations, not as an unhandled rejection
   }
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {

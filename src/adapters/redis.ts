@@ -6,7 +6,6 @@ export class RedisDatabase extends IDatabase {
   private config: RedisConfig;
   private client: RedisClientType | null = null;
   private keyPrefix: string;
-  private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
   private _isReady: boolean = false;
   private _connectionPromise: Promise<void> | null = null;
 
@@ -17,57 +16,31 @@ export class RedisDatabase extends IDatabase {
     this._ensureConnection();
   }
 
-  private async _ensureConnection() {
+  /** Connects once; a failed connect rejects every operation instead of queueing forever. */
+  private _ensureConnection(): Promise<void> {
     if (this._connectionPromise) return this._connectionPromise;
-    this._connectionPromise = (async () => {
-      try {
-        this.client = createClient({
-            url: this.config.url,
-            socket: { 
-                host: this.config.host || '127.0.0.1', 
-                port: this.config.port || 6379,
-                connectTimeout: 5000,
-                reconnectStrategy: false 
-            },
-            password: this.config.password,
-            database: Number(this.config.database) || 0,
-        }) as RedisClientType;
-
-        await this.client.connect();
-        this._isReady = true;
-        this._flushQueue();
-      } catch (error) {
-        this._flushQueueWithError(error);
-      }
-    })();
+    this.client = createClient({
+      url: this.config.url,
+      socket: {
+        host: this.config.host || '127.0.0.1',
+        port: this.config.port || 6379,
+        connectTimeout: 5000,
+        reconnectStrategy: false,
+      },
+      password: this.config.password,
+      database: Number(this.config.database) || 0,
+    }) as RedisClientType;
+    this._connectionPromise = this.client.connect().then(() => { this._isReady = true; });
+    this._connectionPromise.catch(() => {});
     return this._connectionPromise;
   }
 
-  private _flushQueue() {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) item.operation().then(item.resolve).catch(item.reject);
-    }
-  }
-
-  private _flushQueueWithError(error: any) {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) item.reject(error);
-    }
-  }
-
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
-    const operation = async () => {
-        const start = Date.now();
-        const res = await fn();
-        this.recordMetric(op, table, Date.now() - start);
-        return res;
-    };
-    if (this._isReady) return operation();
-    return new Promise((resolve, reject) => {
-      this._queue.push({ operation, resolve, reject });
-    });
+    await this._ensureConnection();
+    const start = Date.now();
+    const res = await fn();
+    this.recordMetric(op, table, Date.now() - start);
+    return res;
   }
 
   private static readonly INCR_LUA = `
@@ -103,17 +76,16 @@ export class RedisDatabase extends IDatabase {
   }
 
   /**
-   * Loads matching rows. A where on `_id` reads one key. A where on `id` tries that key
-   * first and falls back to a table scan, since rows that also have `_id` are stored under `_id`.
+   * Loads matching rows. A where on `_id` reads one key (ids are unique per table).
+   * Anything else, `id` included, scans the table's index since it may match many rows.
    */
   private async _find(table: string, where: Record<string, any> = {}): Promise<any[]> {
     if (where._id != null) return this._load(table, [String(where._id)], where);
-    if (where.id != null) {
-      const hit = await this._load(table, [String(where.id)], where);
-      if (hit.length) return hit;
-    }
     return this._load(table, await this.client!.sMembers(this._idxKey(table)), where);
   }
+
+  /** The field whose value is the row's storage key. */
+  private _idField(row: any): '_id' | 'id' { return row._id != null ? '_id' : 'id'; }
 
   private _prepare(data: Record<string, any>): Record<string, any> {
     const d = { ...data };
@@ -146,16 +118,32 @@ export class RedisDatabase extends IDatabase {
     return this._execute('update', table, async () => {
       const rows = await this._find(table, where);
       if (!rows.length) return 0;
-      const m = this.client!.multi();
       const idx = this._idxKey(table);
-      for (const row of rows) {
-        const oldId = this._rowId(row);
+      const plan = rows.map(row => {
         const next = { ...row, ...data };
-        const newId = this._rowId(next);
-        if (newId !== oldId) m.del(this._getKey(table, oldId)).sRem(idx, oldId);
-        m.set(this._getKey(table, newId), JSON.stringify(next)).sAdd(idx, newId);
-      }
-      await m.exec();
+        return { row, next, oldId: this._rowId(row), newId: this._rowId(next) };
+      });
+      const moves = plan.filter(p => p.newId !== p.oldId);
+      const write = (m: any) => {
+        for (const p of plan) {
+          if (p.newId !== p.oldId) m.del(this._getKey(table, p.oldId)).sRem(idx, p.oldId);
+          m.set(this._getKey(table, p.newId), JSON.stringify(p.next)).sAdd(idx, p.newId);
+        }
+        return m.exec();
+      };
+      if (!moves.length) { await write(this.client!.multi()); return rows.length; }
+
+      // An id change must not overwrite another row: check targets under WATCH, then write atomically.
+      const targets = moves.map(p => p.newId);
+      if (new Set(plan.map(p => p.newId)).size !== plan.length) throw new Error(`update would give several rows the same id in "${table}"`);
+      const sources = new Set(plan.map(p => p.oldId));
+      await this.client!.executeIsolated(async iso => {
+        const keys = targets.map(id => this._getKey(table, id));
+        await iso.watch(keys);
+        const exists = await iso.exists(keys.filter((_, i) => !sources.has(targets[i])));
+        if (exists) { await iso.unwatch(); throw new Error(`update would overwrite an existing row id in "${table}"`); }
+        await write(iso.multi());
+      });
       return rows.length;
     });
   }
@@ -194,6 +182,10 @@ export class RedisDatabase extends IDatabase {
   async increment(table: string, incs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
     return this._execute('increment', table, async () => {
       const rows = await this._find(table, where);
+      for (const r of rows) {
+        const f = this._idField(r);
+        if (f in incs) throw new Error(`Cannot increment "${f}": it is the row's storage id in "${table}"`);
+      }
       const arg = JSON.stringify(incs);
       await Promise.all(rows.map(r => this.client!.eval(RedisDatabase.INCR_LUA, { keys: [this._getKey(table, this._rowId(r))], arguments: [arg] })));
       return rows.length;

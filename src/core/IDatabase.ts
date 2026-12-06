@@ -36,7 +36,8 @@ export abstract class IDatabase {
    * with the first non-null value per column as a type sample.
    */
   protected async prepareBulk(table: string, rows: Record<string, any>[]): Promise<{ keys: string[]; sample: Record<string, any> }> {
-    const sample: Record<string, any> = {};
+    // null prototype: a column named e.g. `constructor` must not look already-set
+    const sample: Record<string, any> = Object.create(null);
     for (const row of rows) {
       await this.runHooks('beforeInsert', table, row);
       for (const k in row) if (sample[k] === undefined || sample[k] === null) sample[k] = row[k];

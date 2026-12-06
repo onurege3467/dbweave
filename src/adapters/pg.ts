@@ -6,7 +6,6 @@ import { SchemaCache } from '../core/schemaCache';
 export class PostgreSQLDatabase extends IDatabase {
   private config: PostgreSQLConfig;
   private pool: Pool | null = null;
-  private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
   private _connected: boolean = false;
   private _schema = new SchemaCache();
   private _connectionPromise: Promise<Pool>;
@@ -22,13 +21,11 @@ export class PostgreSQLDatabase extends IDatabase {
         this.pool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: config.database, max: config.poolSize || 10 });
         this._connected = true;
         resolve(this.pool);
-        this._processQueue();
       } catch (error) {
-        this._queue.forEach(q => q.reject(error));
-        this._queue = [];
         reject(error);
       }
     });
+    this._connectionPromise.catch(() => {}); // surfaced through operations, not as an unhandled rejection
   }
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
@@ -41,14 +38,6 @@ export class PostgreSQLDatabase extends IDatabase {
     });
     this.recordMetric(op, table, Date.now() - start);
     return res;
-  }
-
-  private async _processQueue(): Promise<void> {
-    if (!this._connected) return;
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) { try { item.resolve(await item.operation()); } catch (error) { item.reject(error); } }
-    }
   }
 
   async query(sql: string, params: any[] = []): Promise<any> {
@@ -149,18 +138,21 @@ export class PostgreSQLDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
     const { keys, sample } = await this.prepareBulk(table, dataArray);
+    const inserted: any[] = [];
     const count = await this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
       const cols = keys.map(k => `"${k}"`).join(',');
       const chunk = Math.max(1, Math.floor(60000 / Math.max(1, keys.length))); // pg limit: 65535 params
       const client = await (await this._connectionPromise).connect();
+      inserted.length = 0;
       try {
         await client.query('BEGIN');
         for (let i = 0; i < dataArray.length; i += chunk) {
           const rows = dataArray.slice(i, i + chunk);
           const values: any[] = [];
           const tuples = rows.map(r => `(${keys.map(k => { values.push(r[k] === undefined ? null : this._serializeValue(r[k])); return `$${values.length}`; }).join(',')})`);
-          await client.query(`INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')}`, values);
+          const res = await client.query(`INSERT INTO "${table}" (${cols}) VALUES ${tuples.join(',')} RETURNING "_id"`, values);
+          res.rows.forEach((r: any, j: number) => inserted.push({ _id: r._id, ...rows[j] }));
         }
         await client.query('COMMIT');
       } catch (e) {
@@ -171,7 +163,7 @@ export class PostgreSQLDatabase extends IDatabase {
       }
       return dataArray.length;
     });
-    await this.finishBulk(table, dataArray);
+    await this.finishBulk(table, inserted);
     return count;
   }
 

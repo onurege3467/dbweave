@@ -45,11 +45,17 @@ export class JsonDatabase extends IDatabase {
     }
   }
 
+  /** Numeric value of an id ("7" counts as 7, so generated ids never collide with it). */
+  private static _num(id: any): number {
+    const n = typeof id === 'number' ? id : typeof id === 'string' && id.trim() !== '' ? Number(id) : NaN;
+    return Number.isFinite(n) ? n : 0;
+  }
+
   private _maxId(table: string): number {
     let max = this.maxIds.get(table) ?? -1;
     if (max < 0) {
       max = 0;
-      for (const row of this.db[table]) if (typeof row._id === 'number' && row._id > max) max = row._id;
+      for (const row of this.db[table]) { const n = JsonDatabase._num(row._id); if (n > max) max = n; }
       this.maxIds.set(table, max);
     }
     return max;
@@ -57,7 +63,8 @@ export class JsonDatabase extends IDatabase {
 
   /** Keeps the counter ahead of explicitly supplied numeric ids. */
   private _seenId(table: string, id: any): void {
-    if (typeof id === 'number' && id > this._maxId(table)) this.maxIds.set(table, id);
+    const n = JsonDatabase._num(id);
+    if (n > this._maxId(table)) this.maxIds.set(table, n);
   }
 
   private _nextId(table: string): number {

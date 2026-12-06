@@ -10,8 +10,7 @@ const qi = (id: string) => '`' + String(id).replace(/`/g, '``') + '`';
 
 export class SQLiteDatabase extends IDatabase {
   private db: sqlite3.Database;
-  private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
-  private _isOpen: boolean = false;
+  private _ready: Promise<void>;
   private _schema = new SchemaCache();
 
   constructor(config: SQLiteConfig) {
@@ -20,54 +19,28 @@ export class SQLiteDatabase extends IDatabase {
     const dir = path.dirname(config.path);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     
-    // SQLite open is technically async but the object is returned immediately.
-    // However, we simulate a queue to serialize operations strictly.
+    // Opening is async; every operation awaits it, and an open error rejects them all.
+    let opened!: () => void, failed!: (e: any) => void;
+    this._ready = new Promise<void>((res, rej) => { opened = res; failed = rej; });
+    this._ready.catch(() => {}); // surfaced through operations, not as an unhandled rejection
     this.db = new sqlite3.Database(config.path, (err) => {
-      if (err) {
-        this._flushQueueWithError(err);
-      } else if (config.wal === false) {
-        this._isOpen = true;
-        this._flushQueue();
-      } else {
-        this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;', () => {
-          this._isOpen = true;
-          this._flushQueue();
-        });
-      }
+      if (err) return failed(err);
+      if (config.wal === false) return opened();
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;', e => e ? failed(e) : opened());
     });
-  }
-
-  private _flushQueue() {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) item.operation().then(item.resolve).catch(item.reject);
-    }
-  }
-
-  private _flushQueueWithError(error: any) {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) item.reject(error);
-    }
   }
 
   private async _execute<T>(op: string, table: string, fn: () => Promise<T>): Promise<T> {
-    const operation = async () => {
-        const start = Date.now();
-        const res = await fn().catch(e => {
-          // Table changed outside dbweave: drop cached schema and retry once
-          if (!/no such (table|column)|has no column/i.test(e?.message)) throw e;
-          this._schema.forget(table);
-          return fn();
-        });
-        this.recordMetric(op, table, Date.now() - start);
-        return res;
-    };
-
-    if (this._isOpen) return operation();
-    return new Promise((resolve, reject) => {
-      this._queue.push({ operation, resolve, reject });
+    await this._ready;
+    const start = Date.now();
+    const res = await fn().catch(e => {
+      // Table changed outside dbweave: drop cached schema and retry once
+      if (!/no such (table|column)|has no column/i.test(e?.message)) throw e;
+      this._schema.forget(table);
+      return fn();
     });
+    this.recordMetric(op, table, Date.now() - start);
+    return res;
   }
 
   async query(sql: string, params: any[] = []): Promise<any> {
@@ -175,9 +148,15 @@ export class SQLiteDatabase extends IDatabase {
           const keep = (e: any) => { if (e && !firstError) firstError = e; };
           // A failed prepare never calls the run/finalize callbacks, so reject right here
           const stmt = this.db.prepare(`INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, e => e && reject(e));
-          for (const d of dataArray) stmt.run(keys.map(k => d[k] === undefined ? null : typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), keep);
-          // finalize is queued after every run, so we settle only once all rows are done
-          stmt.finalize(e => { keep(e); firstError ? reject(firstError) : resolve(); });
+          try {
+            for (const d of dataArray) stmt.run(keys.map(k => d[k] === undefined ? null : typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]), keep);
+          } catch (e) {
+            keep(e); // e.g. JSON.stringify on a circular value; stop queuing rows
+          } finally {
+            // finalize is queued after every run (and always releases the statement),
+            // so we settle only once all queued rows are done
+            stmt.finalize(e => { keep(e); firstError ? reject(firstError) : resolve(); });
+          }
         });
         await this.query('COMMIT');
         return dataArray.length;
@@ -210,7 +189,6 @@ export class SQLiteDatabase extends IDatabase {
   async close(): Promise<void> { 
       return new Promise((resolve, reject) => {
           this.db.close(err => {
-             this._isOpen = false;
              err ? reject(err) : resolve()
           }); 
       }); 
