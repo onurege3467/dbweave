@@ -19,11 +19,12 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: npm install -g npm@latest # trusted publishing needs npm 11.5.1 or newer
       - name: Tag matches package.json version
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm ci
       - run: npm run build
       - run: npm test
       - run: npm run smoke
+      # only now: newer npm skips dependency install scripts (sqlite3's native build) during npm ci
+      - run: npm install -g npm@latest # trusted publishing needs npm 11.5.1 or newer
       - run: npm publish --provenance --access public
