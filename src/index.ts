@@ -56,6 +56,8 @@ export { ZPackDatabase } from './adapters/zpack';
 export { stringify as toonStringify, parse as toonParse } from './core/toonFormat';
 export * from './core/types';
 export type { Where, SelectOptions, SortDirection, Operator } from './core/query';
+export { Table } from './core/table';
+export type { WhereOf, FieldOps, TypedSelectOptions, InsertOf, NumericKeys } from './core/table';
 export type { HookType, HookFunction } from './core/IDatabase';
 export type { SeederField, SeederSchema } from './core/seeder';
 export default createDatabase;

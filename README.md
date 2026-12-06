@@ -141,6 +141,21 @@ await mm.migrate();
 await mm.rollback(1);
 ```
 
+### Typed tables
+
+`db.table<T>(name)` returns a typed handle over the same adapter, with no runtime cost. Field names, operand types, `orderBy` keys, `fields` projections (which narrow the result to `Pick<T, K>`) and numeric-only `increment` are all checked at compile time.
+
+```ts
+interface User { _id: number; name: string; age: number; email?: string }
+const users = db.table<User>('users');
+
+await users.insert({ name: 'Ann', age: 30 });
+const adults = await users.select({ age: { $gte: 18 } }, { orderBy: { age: 'desc' } });
+const names = await users.select({}, { fields: ['name'] }); // { name: string }[]
+await users.increment({ age: 1 }, { name: 'Ann' });
+// users.select({ age: { $like: '3%' } });  ← type error: $like is for strings
+```
+
 ### TOON helpers
 
 ```ts

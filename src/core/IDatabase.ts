@@ -1,5 +1,6 @@
 import { telemetry } from './telemetry';
 import type { SelectOptions } from './query';
+import { Table } from './table';
 
 /** A row's own value for `key`; missing, inherited or undefined values become null. */
 export const ownValue = (row: Record<string, any>, key: string): any =>
@@ -81,6 +82,11 @@ export abstract class IDatabase {
    * Selects a single record based on the specified conditions.
    */
   abstract selectOne<T = any>(table: string, where?: Record<string, any> | null, options?: SelectOptions): Promise<T | null>;
+
+  /** A typed view of one table: `db.table<User>('users').select({ age: { $gt: 18 } })`. */
+  table<T extends object = Record<string, any>>(name: string): Table<T> {
+    return new Table<T>(this, name);
+  }
 
   /** Number of matching records. Adapters with a query engine override this. */
   async count(table: string, where?: Record<string, any> | null): Promise<number> {
