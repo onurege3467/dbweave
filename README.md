@@ -54,10 +54,10 @@ Every adapter implements the same methods:
 ### Config per adapter
 
 ```ts
-{ adapter: 'json',     config: { path: './data.json', saveInterval?: 500 } }
+{ adapter: 'json',     config: { path: './data.json', saveInterval?: 500, pretty?: false } }
 { adapter: 'toon',     config: { path: './data.toon' } }
 { adapter: 'zpack',    config: { path: './data.zpack', autoFlush?: true, indexFields?: { users: ['email'] } } }
-{ adapter: 'sqlite',   config: { path: './app.db' } }
+{ adapter: 'sqlite',   config: { path: './app.db', wal?: true } }
 { adapter: 'mysql',    config: { host, port, username, password, database } }
 { adapter: 'postgres', config: { host, port, username, password, database } }
 { adapter: 'mongodb',  config: { url, database } }
@@ -130,6 +130,7 @@ npx dbweave repl
 npm test           # unit tests (file adapters, TOON, seeder)
 npm run db:up      # start MySQL, Postgres, MongoDB, Redis in Docker
 npm run test:db    # run every adapter against live databases
+npm run bench      # build + time each adapter (needs db:up)
 npm run db:down
 ```
 

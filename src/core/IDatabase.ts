@@ -1,5 +1,9 @@
 import { telemetry } from './telemetry';
 
+/** A row's own value for `key`; missing, inherited or undefined values become null. */
+export const ownValue = (row: Record<string, any>, key: string): any =>
+  Object.prototype.hasOwnProperty.call(row, key) && row[key] !== undefined ? row[key] : null;
+
 export type HookType = 'beforeInsert' | 'afterInsert' | 'beforeUpdate' | 'afterUpdate' | 'beforeDelete' | 'afterDelete';
 export type HookFunction = (table: string, data: any) => Promise<void> | void;
 
@@ -29,6 +33,26 @@ export abstract class IDatabase {
     for (const fn of this.hooks[hook]) {
       await fn(table, data);
     }
+  }
+
+  /**
+   * Runs beforeInsert on every row and returns the union of their columns,
+   * with the first non-null value per column as a type sample.
+   */
+  protected async prepareBulk(table: string, rows: Record<string, any>[]): Promise<{ keys: string[]; sample: Record<string, any> }> {
+    // null prototype: a column named e.g. `constructor` must not look already-set
+    const sample: Record<string, any> = Object.create(null);
+    for (const row of rows) {
+      await this.runHooks('beforeInsert', table, row);
+      for (const k of Object.keys(row)) if (sample[k] === undefined || sample[k] === null) sample[k] = row[k];
+    }
+    return { keys: Object.keys(sample), sample };
+  }
+
+  /** Runs afterInsert for every row once the bulk write is committed. */
+  protected async finishBulk(table: string, rows: Record<string, any>[]): Promise<void> {
+    if (!this.hooks.afterInsert.length) return;
+    for (const row of rows) await this.runHooks('afterInsert', table, row);
   }
 
   /**

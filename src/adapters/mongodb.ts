@@ -5,8 +5,7 @@ import { MongoDBConfig } from '../core/types';
 export class MongoDBDatabase extends IDatabase {
   private client: MongoClient;
   private db: Db | null = null;
-  private _isConnected: boolean = false;
-  private _queue: Array<{ operation: () => Promise<any>; resolve: (val: any) => void; reject: (err: any) => void }> = [];
+  private _ready: Promise<void>;
 
   constructor(config: MongoDBConfig) {
     super();
@@ -17,45 +16,15 @@ export class MongoDBDatabase extends IDatabase {
       connectTimeoutMS: 5000
     });
 
-    this._connect(config.database || 'test');
-  }
-
-  private async _connect(dbName: string) {
-    try {
-      await this.client.connect();
-      this.db = this.client.db(dbName);
-      this._isConnected = true;
-      this._flushQueue();
-    } catch (error) {
-      this._flushQueueWithError(error);
-      // Opsiyonel: Yeniden bağlanma mantığı buraya eklenebilir,
-      // ama testler için fail-fast daha iyidir.
-    }
-  }
-
-  private _flushQueue() {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) {
-        item.operation().then(item.resolve).catch(item.reject);
-      }
-    }
-  }
-
-  private _flushQueueWithError(error: any) {
-    while (this._queue.length > 0) {
-      const item = this._queue.shift();
-      if (item) item.reject(error);
-    }
+    // Every operation awaits this; a failed connect rejects them all instead of queueing forever.
+    const dbName = config.database || 'test';
+    this._ready = this.client.connect().then(() => { this.db = this.client.db(dbName); });
+    this._ready.catch(() => {});
   }
 
   private async _execute<T>(fn: () => Promise<T>): Promise<T> {
-    if (this._isConnected) {
-      return fn();
-    }
-    return new Promise((resolve, reject) => {
-      this._queue.push({ operation: fn, resolve, reject });
-    });
+    await this._ready;
+    return fn();
   }
 
   // --- Implementations ---
@@ -112,10 +81,13 @@ export class MongoDBDatabase extends IDatabase {
 
   async bulkInsert(collection: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
-    return this._execute(async () => {
+    await this.prepareBulk(collection, dataArray);
+    const count = await this._execute(async () => {
       const res = await this.db!.collection(collection).insertMany(dataArray);
       return res.insertedCount;
     });
+    await this.finishBulk(collection, dataArray);
+    return count;
   }
 
   async increment(collection: string, incs: Record<string, number>, where: any = {}): Promise<number> {
@@ -134,7 +106,6 @@ export class MongoDBDatabase extends IDatabase {
 
   async close(): Promise<void> {
     if (this.client) await this.client.close();
-    this._isConnected = false;
   }
 
   // Helper: _id handling and query formatting

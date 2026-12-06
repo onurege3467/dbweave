@@ -19,7 +19,10 @@ export interface FileConfig extends BaseConfig {
 
 export interface MySQLConfig extends NetworkConfig {}
 export interface PostgreSQLConfig extends NetworkConfig {}
-export interface SQLiteConfig extends FileConfig {}
+export interface SQLiteConfig extends FileConfig {
+  /** WAL journal + synchronous=NORMAL: much faster writes. Default true. */
+  wal?: boolean;
+}
 export interface MongoDBConfig extends NetworkConfig {}
 export interface RedisConfig extends NetworkConfig {
   keyPrefix?: string;
@@ -27,6 +30,8 @@ export interface RedisConfig extends NetworkConfig {
 
 export interface JsonConfig extends FileConfig {
   saveInterval?: number;
+  /** Indent the saved file (slower, larger). Default false. */
+  pretty?: boolean;
 }
 
 export interface ZPackConfig extends FileConfig {

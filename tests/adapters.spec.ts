@@ -252,6 +252,29 @@ describe('Database Adapters Integration Tests', () => {
         expect(all.length).toBeGreaterThanOrEqual(10);
       });
 
+      it('should keep every column when bulk rows have different shapes', async () => {
+        await db.bulkInsert(testTable, [{ kind: 'shape', label: 'A' }, { kind: 'shape', label: 'B', extra: 'x' }]);
+        const rows = await db.select(testTable, { kind: 'shape' });
+        expect(rows).toHaveLength(2);
+        expect(rows.find((r: any) => r.label === 'B').extra).toBe('x');
+      });
+
+      it('should run insert hooks for bulk rows', async () => {
+        const seen: any[] = [];
+        const before = (_t: string, row: any) => { if (row.kind === 'hooked') row.stamped = 'yes'; };
+        const after = (_t: string, row: any) => { if (row.kind === 'hooked') seen.push(row); };
+        db.on('beforeInsert', before);
+        db.on('afterInsert', after);
+        await db.bulkInsert(testTable, [{ kind: 'hooked' }, { kind: 'hooked' }]);
+        const rows = await db.select(testTable, { kind: 'hooked' });
+        expect(rows).toHaveLength(2);
+        expect(rows.every((r: any) => r.stamped === 'yes')).toBe(true);
+        expect(seen).toHaveLength(2);
+        const hooks = (db as any).hooks ?? (db as any).db?.hooks;
+        hooks.beforeInsert.splice(hooks.beforeInsert.indexOf(before), 1);
+        hooks.afterInsert.splice(hooks.afterInsert.indexOf(after), 1);
+      });
+
       describe('🔥 Advanced & Stress Tests', () => {
 
         it('should handle atomic concurrent increments (Race Condition Check)', async () => {

@@ -525,7 +525,8 @@ export class ZPackAdapter extends IDatabase {
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
-    return this._execute(async () => {
+    await this.prepareBulk(table, dataArray);
+    const count = await this._execute(async () => {
         for (const d of dataArray) {
             const nextId = (this.tableMaxId.get(table) || 0) + 1;
             const record = this._coerce(table, d, nextId);
@@ -538,6 +539,8 @@ export class ZPackAdapter extends IDatabase {
         }
         return dataArray.length;
     });
+    await this.finishBulk(table, dataArray);
+    return count;
   }
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
