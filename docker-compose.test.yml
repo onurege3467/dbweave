@@ -1,0 +1,20 @@
+# Throwaway databases for `npm run test:db`. Credentials here are test-only.
+services:
+  mysql:
+    image: mysql:8.4
+    environment: { MYSQL_ROOT_PASSWORD: dbweave, MYSQL_DATABASE: dbweave_test }
+    ports: ["3407:3306"]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-pdbweave"], interval: 2s, retries: 60 }
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: dbweave, POSTGRES_PASSWORD: dbweave, POSTGRES_DB: dbweave_test }
+    ports: ["5433:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "dbweave"], interval: 2s, retries: 60 }
+  mongo:
+    image: mongo:7
+    ports: ["27018:27017"]
+    healthcheck: { test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ping:1})"], interval: 2s, retries: 60 }
+  redis:
+    image: redis:7-alpine
+    ports: ["6380:6379"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 60 }

@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import createDatabase, { IDatabase } from '../src';
 import { DatabaseOptions } from '../src';
-dotenv.config()
+dotenv.config({ path: process.env.DOTENV_PATH || '.env' });
 // Test edilecek adaptörlerin listesini hazırla
 const adaptersToTest: { name: string; options: DatabaseOptions; setup?: () => Promise<void>; teardown?: () => Promise<void> }[] = [];
 

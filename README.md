@@ -124,6 +124,15 @@ npx dbweave zpack --help
 npx dbweave repl
 ```
 
+## Development
+
+```bash
+npm test           # unit tests (file adapters, TOON, seeder)
+npm run db:up      # start MySQL, Postgres, MongoDB, Redis in Docker
+npm run test:db    # run every adapter against live databases
+npm run db:down
+```
+
 ## License
 
 ISC
