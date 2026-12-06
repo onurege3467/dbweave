@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 64" width="300" height="64" role="img" aria-label="dbweave">
+  <title>dbweave</title>
+  <style>
+    .word { fill: #1C2024; font: 700 38px ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; letter-spacing: -0.5px; }
+    .db { fill: #4F46E5; }
+    @media (prefers-color-scheme: dark) { .word { fill: #EDEEF0; } .db { fill: #8B7CF6; } }
+  </style>
+  <defs>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7C66F2"/>
+      <stop offset="1" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="b" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="1" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-linecap="round" stroke-width="5">
+    <path d="M12 52 C 24 44, 40 44, 52 32" stroke="url(#b)"/>
+    <ellipse cx="32" cy="16" rx="20" ry="7" stroke="url(#a)"/>
+    <path d="M12 32 a20 7 0 0 0 40 0" stroke="url(#a)"/>
+    <path d="M12 48 a20 7 0 0 0 40 0" stroke="url(#a)"/>
+    <path d="M12 16 v32 M52 16 v32" stroke="url(#a)"/>
+    <path d="M12 32 C 24 22, 40 22, 52 12" stroke="url(#b)"/>
+  </g>
+  <text x="72" y="45" class="word"><tspan class="db">db</tspan>weave</text>
+</svg>

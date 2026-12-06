@@ -53,6 +53,8 @@
   ],
   "author": "onurege3467",
   "license": "ISC",
+  "homepage": "https://github.com/onurege3467/dbweave#readme",
+  "bugs": "https://github.com/onurege3467/dbweave/issues",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/onurege3467/dbweave.git"
