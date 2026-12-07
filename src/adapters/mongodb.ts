@@ -46,19 +46,23 @@ export class MongoDBDatabase extends IDatabase {
   async update(collection: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', collection, { data, where });
     const formattedWhere = this._formatQuery(where);
-    return this._execute(async () => {
+    const affected = await this._execute(async () => {
       const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data }, { session: this._session });
       return res.modifiedCount;
     });
+    await this.runHooks('afterUpdate', collection, { affected });
+    return affected;
   }
 
   async delete(collection: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', collection, where);
     const formattedWhere = this._formatQuery(where);
-    return this._execute(async () => {
+    const affected = await this._execute(async () => {
       const res = await this.db!.collection(collection).deleteMany(formattedWhere, { session: this._session });
       return res.deletedCount;
     });
+    await this.runHooks('afterDelete', collection, { affected });
+    return affected;
   }
 
   async select<T = any>(collection: string, where: any = {}, options?: SelectOptions): Promise<T[]> {

@@ -1,6 +1,6 @@
 import { IDatabase } from '../core/IDatabase';
 import fs from 'fs/promises';
-import { writeFileSync } from 'fs';
+import { writeFileAtomic, writeFileAtomicSync } from '../core/fsutil';
 import path from 'path';
 import { JsonConfig } from '../core/types';
 import { matcher, applyOptions, SelectOptions } from '../core/query';
@@ -27,8 +27,9 @@ export class JsonDatabase extends IDatabase {
     this.filePath = config.path;
     this.saveInterval = config.saveInterval || 500;
     this.pretty = config.pretty ?? false;
-    process.on('exit', () => this.flushSync());
+    process.on('exit', this._onExit);
     this.initPromise = this._load();
+    this.initPromise.catch(() => {}); // reported by every operation instead
   }
 
   private async _execute<T>(op: string, table: string, fn: () => T): Promise<T> {
@@ -38,16 +39,33 @@ export class JsonDatabase extends IDatabase {
     return res;
   }
 
+  private readonly _onExit = () => this.flushSync();
+  /** Set when the file could not be read: nothing is ever written over it. */
+  private _loadError: Error | null = null;
+
+  /**
+   * Only a missing file starts an empty database. An unreadable or corrupt file is an error for
+   * every operation, and the file is never overwritten.
+   */
   private async _load(): Promise<void> {
-    try {
-      const dir = path.dirname(this.filePath);
-      await fs.mkdir(dir, { recursive: true });
-      const fileContent = await fs.readFile(this.filePath, 'utf-8');
-      this.db = JSON.parse(fileContent);
-    } catch (error: any) {
-      if (error.code === 'ENOENT') { this.db = {}; await this._saveNow(); }
-      else { this.db = {}; }
+    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    let text: string;
+    try { text = await fs.readFile(this.filePath, 'utf-8'); }
+    catch (error: any) {
+      if (error.code === 'ENOENT') { this.db = {}; return; }
+      throw this._fail(`cannot read ${this.filePath}: ${error.message}`);
     }
+    if (text.trim() === '') { this.db = {}; return; } // an empty file is an empty database
+    let data: any;
+    try { data = JSON.parse(text); } catch (error: any) { throw this._fail(`${this.filePath} is not valid JSON (${error.message})`); }
+    if (data === null || typeof data !== 'object' || Array.isArray(data) || Object.values(data).some(t => !Array.isArray(t)))
+      throw this._fail(`${this.filePath} is not a dbweave JSON database (expected { table: [rows] })`);
+    this.db = data;
+  }
+
+  private _fail(msg: string): Error {
+    this._loadError = new Error(`JsonDB: ${msg}. The file was left untouched.`);
+    return this._loadError;
   }
 
   /** Numeric value of an id ("7" counts as 7, so generated ids never collide with it). */
@@ -117,7 +135,7 @@ export class JsonDatabase extends IDatabase {
   private _saving: Promise<void> = Promise.resolve();
 
   private _saveNow(): Promise<void> {
-    if (!this.isDirty || this.txActive) return this._saving;
+    if (!this.isDirty || this.txActive || this._loadError) return this._saving;
     if (this.saveDebounceTimeout) clearTimeout(this.saveDebounceTimeout);
     this.saveDebounceTimeout = null;
     let data: string;
@@ -126,7 +144,7 @@ export class JsonDatabase extends IDatabase {
     this.isDirty = false;
     this._pending = data;
     this._saving = this._saving
-      .then(() => fs.writeFile(this.filePath, data))
+      .then(() => writeFileAtomic(this.filePath, data))
       .catch(error => { this.isDirty = true; console.error("JsonDB save error:", error); })
       .finally(() => { if (this._pending === data) this._pending = null; });
     return this._saving;
@@ -134,10 +152,11 @@ export class JsonDatabase extends IDatabase {
 
   private flushSync(): void {
     // During a transaction only the committed snapshot may reach disk
+    if (this._loadError) return;
     const live = !this.txSnap && (this.isDirty || this._pending !== null);
     try {
       const data = this.txSnap ? this._serialize(this.txSnap) : live ? (this.isDirty ? this._serialize() : this._pending) : null;
-      if (data !== null) writeFileSync(this.filePath, data);
+      if (data !== null) writeFileAtomicSync(this.filePath, data);
       if (live) { this.isDirty = false; this._pending = null; }
     } catch (error) { }
   }
@@ -190,8 +209,10 @@ export class JsonDatabase extends IDatabase {
         this._seenId(table, newRow._id);
         const newId = newRow._id;
         this.db[table].push(newRow);
-        this.runHooks('afterInsert', table, newRow);
-        return newId;
+        return newRow;
+      }).then(async newRow => {
+        await this.runHooks('afterInsert', table, newRow);
+        return newRow._id;
       });
     });
   }
@@ -204,10 +225,9 @@ export class JsonDatabase extends IDatabase {
         let affected = 0;
         const m = matcher(where);
         for (const row of this.db[table]) if (m(row)) { Object.assign(row, data); this._seenId(table, row._id); affected++; }
-        this.runHooks('afterUpdate', table, { affected });
         return affected;
       });
-    });
+    }).then(async affected => { await this.runHooks('afterUpdate', table, { affected }); return affected; });
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
@@ -218,11 +238,9 @@ export class JsonDatabase extends IDatabase {
         const initial = this.db[table].length;
         const m = matcher(where);
         this.db[table] = this.db[table].filter(row => !m(row));
-        const affected = initial - this.db[table].length;
-        this.runHooks('afterDelete', table, { affected });
-        return affected;
+        return initial - this.db[table].length;
       });
-    });
+    }).then(async affected => { await this.runHooks('afterDelete', table, { affected }); return affected; });
   }
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
@@ -311,7 +329,10 @@ export class JsonDatabase extends IDatabase {
     return this.increment(table, incs, where);
   }
 
-  async close(): Promise<void> { await this._saveNow(); }
+  async close(): Promise<void> {
+    process.off('exit', this._onExit);
+    await this._saveNow();
+  }
 }
 
 export default JsonDatabase;

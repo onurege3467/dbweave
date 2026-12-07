@@ -1,6 +1,6 @@
 import { Command } from 'commander';
-import chalk from 'chalk';
-import ora from 'ora';
+import { color as chalk } from '../utils/term';
+import { status as ora } from '../utils/term';
 import fs from 'fs';
 import { getDatabase } from '../utils/config';
 import { formatBytes } from '../utils/config';

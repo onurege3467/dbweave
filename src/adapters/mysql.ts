@@ -161,7 +161,7 @@ export class MySQLDatabase extends IDatabase {
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
-    return this._execute('update', table, async () => {
+    const affected = await this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(", ");
       const { whereClause, values } = this._buildWhereClause(where);
@@ -169,16 +169,20 @@ export class MySQLDatabase extends IDatabase {
       const result = await this.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...values]);
       return result.affectedRows;
     });
+    await this.runHooks('afterUpdate', table, { affected });
+    return affected;
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
-    return this._execute('delete', table, async () => {
+    const affected = await this._execute('delete', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const result = await this.query(`DELETE FROM ${qi(table)} ${whereClause}`, values);
       return result.affectedRows;
     });
+    await this.runHooks('afterDelete', table, { affected });
+    return affected;
   }
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
@@ -221,10 +225,10 @@ export class MySQLDatabase extends IDatabase {
       const placeholders = dataArray.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
       const values = dataArray.flatMap(obj => keys.map(k => this._serializeValue(ownValue(obj, k))));
       const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
-      return result.affectedRows;
+      return { n: result.affectedRows, first: Number(result.insertId) };
     });
-    await this.finishBulk(table, dataArray);
-    return affected;
+    await this.finishBulk(table, dataArray.map((d, i) => ({ _id: affected.first + i, ...d })));
+    return affected.n;
   }
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {

@@ -37,8 +37,12 @@ export interface JsonConfig extends FileConfig {
 }
 
 export interface ZPackConfig extends FileConfig {
+  /** Write the index footer after every write (slower writes, instant reopen). */
   autoFlush?: boolean;
+  /** In-memory secondary indexes for equality lookups: `{ users: ['email'] }`. */
   indexFields?: Record<string, string[]>;
+  /** Deflate each new document. Independent of `cache`; files stay readable either way. */
+  compression?: boolean;
 }
 
 export interface ToonConfig extends FileConfig {

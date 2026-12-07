@@ -138,7 +138,7 @@ export class SQLiteDatabase extends IDatabase {
 
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
-    return this._execute('update', table, async () => {
+    const affected = await this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const set = Object.keys(data).map(k => `${qi(k)} = ?`).join(',');
       const { whereClause, values: whereValues } = this._buildWhereClause(where);
@@ -146,17 +146,21 @@ export class SQLiteDatabase extends IDatabase {
       const res = await this.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...whereValues]);
       return res.changes;
     });
+    await this.runHooks('afterUpdate', table, { affected });
+    return affected;
   }
 
   async delete(table: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
-    return this._execute('delete', table, async () => {
+    const affected = await this._execute('delete', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
       const res = await this.query(sql, values);
       return res.changes;
     });
+    await this.runHooks('afterDelete', table, { affected });
+    return affected;
   }
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
@@ -194,16 +198,16 @@ export class SQLiteDatabase extends IDatabase {
   async bulkInsert(table: string, dataArray: any[]): Promise<number> {
     if (!dataArray.length) return 0;
     // beforeInsert hooks run first, outside the gate, so they may use the database
-    const prep = await this.prepareBulk(table, dataArray);
+    const prep = { ...(await this.prepareBulk(table, dataArray)), ids: [] as number[] };
     // One connection: alone, a batch runs as its own transaction so no other statement can join it
     const count = this._txHooks === null
       ? await this.transaction<number>(tx => (tx as any)._bulkWrite(table, dataArray, prep))
       : await this._bulkWrite(table, dataArray, prep);
-    await this.finishBulk(table, dataArray); // after commit when standalone
+    await this.finishBulk(table, dataArray.map((d, i) => ({ _id: prep.ids[i], ...d }))); // after commit when standalone
     return count;
   }
 
-  private async _bulkWrite(table: string, dataArray: any[], { keys, sample }: { keys: string[]; sample: Record<string, any> }): Promise<number> {
+  private async _bulkWrite(table: string, dataArray: any[], { keys, sample, ids }: { keys: string[]; sample: Record<string, any>; ids: number[] }): Promise<number> {
     return this._execute('bulkInsert', table, async () => {
       await this.ensureTable(table, sample);
       // A savepoint works both alone and inside a transaction
@@ -215,7 +219,7 @@ export class SQLiteDatabase extends IDatabase {
           // A failed prepare never calls the run/finalize callbacks, so reject right here
           const stmt = this.db.prepare(`INSERT INTO ${qi(table)} (${keys.map(k => qi(k)).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, e => e && reject(e));
           try {
-            for (const d of dataArray) stmt.run(keys.map(k => this._serializeValue(ownValue(d, k))), keep);
+            dataArray.forEach((d, i) => stmt.run(keys.map(k => this._serializeValue(ownValue(d, k))), function (this: any, e: any) { keep(e); if (!e) ids[i] = this.lastID; }));
           } catch (e) {
             keep(e); // e.g. JSON.stringify on a circular value; stop queuing rows
           } finally {

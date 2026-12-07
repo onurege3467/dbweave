@@ -4,6 +4,16 @@ import type { RedisClientType } from 'redis';
 import { telemetry } from './telemetry';
 import type { SelectOptions } from './query';
 
+/** JSON with object keys sorted at every depth (Dates as ISO text); undefined members are left out. */
+export function stableKey(v: any): string {
+  if (v instanceof Date) return JSON.stringify(v.toISOString());
+  if (Array.isArray(v)) return '[' + v.map(x => (x === undefined ? 'null' : stableKey(x))).join(',') + ']';
+  if (v !== null && typeof v === 'object') {
+    return '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stableKey(v[k])).join(',') + '}';
+  }
+  return typeof v === 'bigint' ? `"${v}n"` : JSON.stringify(v) ?? 'null';
+}
+
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
   private cacheType: 'memory' | 'redis';
@@ -85,14 +95,23 @@ export class CacheWrapper extends IDatabase {
     return this.tableCaches[table];
   }
 
-  /** `table:kind:where`: every read kind of a table shares the `table:` namespace that clears match. */
-  private _generateKey(table: string, kind: 'all' | 'one', where: Record<string, any> | null): string {
-    const sortedWhere = where ? Object.keys(where).sort().reduce((acc: any, key) => {
-      acc[key] = where[key];
-      return acc;
-    }, {}) : {};
-    const key = `${table}:${kind}:${JSON.stringify(sortedWhere)}`;
-    return this.cacheType === 'redis' ? `${this.keyPrefix}${key}` : key;
+  /**
+   * `table:version:kind:where[:options]`. Objects are serialized with sorted keys at every depth,
+   * so equivalent queries share one entry. Table names are encoded (no raw ':').
+   */
+  private async _key(table: string, kind: 'all' | 'one', where: Record<string, any> | null, options?: SelectOptions): Promise<string> {
+    const t = encodeURIComponent(table);
+    const ver = this._usesRedis() ? await this._version(t) : '0';
+    const key = `${t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options) : ''}`;
+    return this._usesRedis() ? `${this.keyPrefix}${key}` : key;
+  }
+
+  private _usesRedis(): boolean { return this.cacheType === 'redis' && this.redisAvailable && !!this.redisClient; }
+
+  /** The table's namespace version in Redis; clearing bumps it, so no key scan is needed. */
+  private async _version(t: string): Promise<string> {
+    try { return (await this.redisClient!.get(`${this.keyPrefix}v:${t}`)) ?? '0'; }
+    catch { this.redisAvailable = false; return '0'; }
   }
 
   private async _getCacheValue(cache: any, key: string, table: string): Promise<any> {
@@ -132,13 +151,10 @@ export class CacheWrapper extends IDatabase {
 
   private async _clearCache(table: string): Promise<void> {
     this.epoch++;
-    if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
-      try {
-        const keys = await this.redisClient.keys(`${this.keyPrefix}${table}:*`);
-        if (keys.length) await this.redisClient.del(keys);
-      } catch {
-        this.redisAvailable = false;
-      }
+    if (this._usesRedis()) {
+      // O(1): old entries become unreachable and expire with their TTL (no KEYS scan)
+      try { await this.redisClient!.incr(`${this.keyPrefix}v:${encodeURIComponent(table)}`); }
+      catch { this.redisAvailable = false; }
     }
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
@@ -166,7 +182,7 @@ export class CacheWrapper extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, 'all', where) + (options ? ':' + JSON.stringify(options) : '');
+    const key = await this._key(table, 'all', where, options);
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
@@ -180,7 +196,7 @@ export class CacheWrapper extends IDatabase {
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, 'one', where) + (options ? ':' + JSON.stringify(options) : '');
+    const key = await this._key(table, 'one', where, options);
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 

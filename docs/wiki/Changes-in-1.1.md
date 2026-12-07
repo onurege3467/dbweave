@@ -1,0 +1,31 @@
+# Changes in 1.1
+
+1.1 is a drop-in upgrade. Behavior changes are listed so nothing surprises you.
+
+## Safer files
+
+- **JSON and TOON never overwrite a file they could not read.** A corrupt or unreadable file is an error on every call, and the file is left untouched. Only a missing or empty file starts an empty database. (1.0 started with `{}` and could replace your data on the next save.)
+- **JSON and TOON save atomically**: the data goes to a temp file that is renamed over the target, so a crash mid-save leaves the old file whole.
+
+## ZPack format 2
+
+- Values keep their types after reopen; 1.0 read everything back as text.
+- No more 255-byte key/value or 64 KiB row limits.
+- Compression has its own `compression` option; 1.0 tied it to `cache`.
+- Updates rewrite the row under the same document id; 1.0 left the old version live in the file.
+- `close()` throws when it fails instead of hiding the error.
+- Old files still open and work. Run `vacuum()` to upgrade them. See [Adapters](Adapters#zpack).
+
+## Hooks: one contract everywhere
+
+- `afterUpdate` and `afterDelete` now run on SQLite, MySQL, PostgreSQL, MongoDB and Redis too (1.0 ran them only on the file adapters).
+- JSON and TOON await `after*` hooks.
+- ZPack `set` runs hooks, and `bulkInsert` gives `afterInsert` full rows with `_id` on every adapter.
+- See [Caching and Hooks](Caching-and-Hooks#hooks).
+
+## Other
+
+- Redis `count()` without a condition is one `SCARD`.
+- The Redis cache invalidates with a per-table version (`INCR`) instead of `KEYS` + `DEL`.
+- Cache keys ignore object key order at every depth.
+- The CLI no longer depends on `chalk`, `inquirer` or `ora`. dbweave now installs only `commander` and `lru-cache`.

@@ -1,6 +1,6 @@
 import { Command } from 'commander';
-import chalk from 'chalk';
-import ora from 'ora';
+import { color as chalk } from '../utils/term';
+import { status as ora } from '../utils/term';
 import { getDatabase } from '../utils/config';
 
 export const cacheCommand = new Command().name('cache');

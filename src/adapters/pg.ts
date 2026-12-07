@@ -106,7 +106,7 @@ export class PostgreSQLDatabase extends IDatabase {
 
   async update(table: string, data: any, where: any): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
-    return this._execute('update', table, async () => {
+    const affected = await this._execute('update', table, async () => {
       await this.ensureTable(table, { ...data, ...sampleOf(where) });
       const dataKeys = Object.keys(data);
       const set = dataKeys.map((k, i) => `${qi(k)} = $${i + 1}`).join(",");
@@ -116,11 +116,13 @@ export class PostgreSQLDatabase extends IDatabase {
       const res = await pool.query(sql, [...Object.values(data).map(v => this._serializeValue(v)), ...whereValues]);
       return res.rowCount ?? 0;
     });
+    await this.runHooks('afterUpdate', table, { affected });
+    return affected;
   }
 
   async delete(table: string, where: any): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
-    return this._execute('delete', table, async () => {
+    const affected = await this._execute('delete', table, async () => {
       await this.ensureTable(table, sampleOf(where));
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `DELETE FROM ${qi(table)} ${whereClause}`;
@@ -128,6 +130,8 @@ export class PostgreSQLDatabase extends IDatabase {
       const res = await pool.query(sql, values);
       return res.rowCount ?? 0;
     });
+    await this.runHooks('afterDelete', table, { affected });
+    return affected;
   }
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {

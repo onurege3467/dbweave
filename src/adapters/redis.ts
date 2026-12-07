@@ -200,7 +200,7 @@ export class RedisDatabase extends IDatabase {
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeUpdate', table, { data, where });
-    return this._execute('update', table, async () => {
+    const affected = await this._execute('update', table, async () => {
       const rows = await this._find(table, where);
       if (!rows.length) return 0;
       const idx = this._idxKey(table);
@@ -234,11 +234,13 @@ export class RedisDatabase extends IDatabase {
       });
       return rows.length;
     });
+    await this.runHooks('afterUpdate', table, { affected });
+    return affected;
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
     await this.runHooks('beforeDelete', table, where);
-    return this._execute('delete', table, async () => {
+    const affected = await this._execute('delete', table, async () => {
       const rows = await this._find(table, where);
       if (!rows.length) return 0;
       const ids = rows.map(r => this._rowId(r));
@@ -246,6 +248,16 @@ export class RedisDatabase extends IDatabase {
       rows.forEach((r, i) => this._ixWrite(m, table, r, ids[i], 'sRem'));
       const [removed] = await m.exec();
       return Number(removed); // rows a concurrent write already moved or deleted are not counted
+    });
+    await this.runHooks('afterDelete', table, { affected });
+    return affected;
+  }
+
+  /** Without a condition: the size of the table's id set, no rows loaded. */
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this._execute('count', table, async () => {
+      if (!where || !Object.keys(where).some(k => where[k] !== undefined)) return this.client!.sCard(this._idxKey(table));
+      return (await this._find(table, where)).length;
     });
   }
 

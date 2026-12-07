@@ -7,8 +7,24 @@ import { ZPackConfig } from '../core/types';
 import { matcher, plainEq, applyOptions, SelectOptions } from '../core/query';
 
 /**
- * ZPackDatabase: Low-level Binary Storage
+ * ZPack file formats.
+ *
+ * v2 (written by dbweave 1.1+): an 8-byte header `ZPK2` + version byte, then records
+ *   [u32 length][u32 docId][payload: length bytes]
+ * payload = [u8 flags][JSON document, deflated when flags & 1]; length 0 = tombstone (deleted).
+ * Values keep their JSON types, and a document may be up to 4 GiB.
+ * An index footer is a record with docId 0xFFFFFFFF whose payload ends with the record's total size,
+ * so the last 4 bytes of a file that ends in a footer locate it.
+ *
+ * v1 (legacy, no header): [u16 length][u32 docId][fields: u8 keyLen, key, u8 valLen, value]...
+ * Values are text. Legacy files are still read and appended to (within v1's limits, which are
+ * checked); `vacuum()` rewrites a legacy file as v2.
  */
+const MAGIC = Buffer.from('ZPK2');
+const HEADER_SIZE = 8;
+const FOOTER_ID = 0xffffffff;
+const MAX_DOC_ID = FOOTER_ID - 1;
+
 interface ZPackSnapshot { fileSize: bigint; contentEnd: bigint; nextId: number; index: Map<number, bigint>; deleted: Set<number> }
 
 export class ZPackDatabase {
@@ -17,166 +33,155 @@ export class ZPackDatabase {
   private fileSize: bigint = 0n;
   private index: Map<number, bigint> = new Map();
   private deleted: Set<number> = new Set();
-  private version: number = 1;
   private _nextId: number = 1;
   private _writeQueue: Promise<any> = Promise.resolve();
   private _closed: boolean = false;
   private _autoFlush: boolean;
   private _contentEnd: bigint = 0n;
   private _compression: boolean;
+  /** Format of the open file: 2, or 1 for a legacy file. */
+  private _format: 1 | 2 = 2;
 
   constructor(filePath: string, options: { autoFlush?: boolean; compression?: boolean } = {}) {
-    if (!filePath || typeof filePath !== "string") throw new Error("ZPackDatabase: 'filePath' zorunludur.");
+    if (!filePath || typeof filePath !== 'string') throw new Error("ZPackDatabase: 'filePath' is required.");
     this.filePath = filePath;
     this._autoFlush = options.autoFlush === true;
     this._compression = options.compression === true;
   }
+
+  /** The open file's format version (1 = legacy text values, 2 = typed JSON documents). */
+  get format(): 1 | 2 { return this._format; }
 
   async open(): Promise<void> {
     if (this.fd) return;
     try {
       this.fd = await fsp.open(this.filePath, fs.constants.O_RDWR);
     } catch (err: any) {
-      if (err && err.code === "ENOENT") {
-        this.fd = await fsp.open(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT);
-      } else throw err;
+      if (err && err.code === 'ENOENT') this.fd = await fsp.open(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT);
+      else throw err;
     }
+    this._closed = false;
     await this._recover();
-    const stat = await this.fd.stat();
-    this.fileSize = BigInt(stat.size);
-    this._contentEnd = this.fileSize;
-    if (!(await this._tryLoadIndexFromFooter())) await this._scanAndRebuildIndex();
-    if (this.index.size > 0) {
-      let maxId = 0;
-      for (const docId of this.index.keys()) if (docId > maxId) maxId = docId;
-      this._nextId = maxId + 1;
+    this.fileSize = BigInt((await this.fd.stat()).size);
+    this.index.clear(); this.deleted.clear();
+    if (this.fileSize === 0n) {
+      const header = Buffer.alloc(HEADER_SIZE);
+      MAGIC.copy(header, 0); header.writeUInt8(2, 4);
+      await this.fd.write(header, 0, HEADER_SIZE, 0);
+      await this.fd.sync();
+      this.fileSize = BigInt(HEADER_SIZE);
+      this._format = 2;
+    } else {
+      const head = Buffer.alloc(HEADER_SIZE);
+      const { bytesRead } = await this.fd.read(head, 0, HEADER_SIZE, 0);
+      this._format = bytesRead === HEADER_SIZE && head.subarray(0, 4).equals(MAGIC) ? 2 : 1;
+      if (this._format === 2 && head.readUInt8(4) !== 2) {
+        await this.fd.close(); this.fd = null;
+        throw new Error(`ZPack: ${this.filePath} has unsupported format version ${head.readUInt8(4)}`);
+      }
     }
+    this._contentEnd = this.fileSize;
+    const loaded = this._format === 2 ? await this._loadFooterV2() : await this._loadFooterV1();
+    if (!loaded) await (this._format === 2 ? this._scanV2() : this._scanV1());
+    let maxId = 0;
+    for (const id of this.index.keys()) if (id > maxId) maxId = id;
+    for (const id of this.deleted) if (id > maxId) maxId = id;
+    this._nextId = maxId + 1;
   }
 
+  /** Writes a fresh index footer and closes the file. Errors are thrown, never swallowed. */
   async close(): Promise<void> {
     if (this._closed || !this.fd) return;
-    await this._writeFooter();
-    await this.fd.close();
-    this.fd = null;
-    this._closed = true;
+    try { await this._enqueue(() => this._writeFooter()); }
+    finally {
+      await this.fd?.close();
+      this.fd = null;
+      this._closed = true;
+    }
   }
 
+  /** Rewrites the file with only the live documents (as format v2, also for a legacy file). */
   async vacuum(): Promise<void> {
     this._ensureOpen();
     return this._enqueue(async () => {
       // vacuum replaces the file a rollback would truncate
       if (this._inTx) throw new Error('ZPack: vacuum is not allowed during a transaction');
-      const tempPath = this.filePath + ".tmp";
+      const tempPath = this.filePath + '.vacuum';
+      await fsp.unlink(tempPath).catch(() => {});
       const tempDb = new ZPackDatabase(tempPath, { autoFlush: false, compression: this._compression });
       await tempDb.open();
-      for (const docId of this.index.keys()) {
-        const doc = await this.get(docId);
-        if (doc) await tempDb.insert(doc, docId);
+      try {
+        for (const docId of this.index.keys()) {
+          const doc = await this._read(docId);
+          if (doc) await tempDb.insert(doc, docId);
+        }
+        await tempDb.close();
+      } catch (e) {
+        await tempDb.close().catch(() => {});
+        await fsp.unlink(tempPath).catch(() => {});
+        throw e;
       }
-      await tempDb.close();
       await this.fd!.close();
-      await fsp.rename(tempPath, this.filePath);
       this.fd = null;
-      this.index.clear();
-      this.deleted.clear();
+      await fsp.rename(tempPath, this.filePath);
       await this.open();
     });
   }
 
   async insert(document: Record<string, any>, docId?: number): Promise<number> {
     this._ensureOpen();
-    const payload = this._encodeDocument(document, docId);
+    const id = this._takeId(docId);
+    const payload = this._encode(document, id);
     return this._enqueue(async () => {
-      const writeOffset = this.fileSize;
-      await this.fd!.write(payload, 0, payload.length, Number(writeOffset));
-      this.fileSize = writeOffset + BigInt(payload.length);
-      this._contentEnd = this.fileSize;
-      const parsed = this._peekDocMeta(payload);
-      if (parsed.fieldCount === 0) {
-        this.index.delete(parsed.docId);
-        this.deleted.add(parsed.docId);
-      } else {
-        this.index.set(parsed.docId, writeOffset);
-        this.deleted.delete(parsed.docId);
-        if (parsed.docId >= this._nextId) this._nextId = parsed.docId + 1;
-      }
-      if (this._autoFlush) await this._internalWriteFooter();
-      return parsed.docId;
+      this._ensureOpen();
+      const offset = await this._append(payload);
+      this.index.set(id, offset);
+      this.deleted.delete(id);
+      if (this._autoFlush) await this._writeFooter();
+      return id;
     });
   }
 
   async insertBatch(documents: Record<string, any>[]): Promise<number[]> {
     this._ensureOpen();
     if (!Array.isArray(documents) || documents.length === 0) return [];
-    const payloads: Buffer[] = [];
-    const metas: any[] = [];
-    for (const doc of documents) {
-      const buf = this._encodeDocument(doc);
-      payloads.push(buf);
-      metas.push(this._peekDocMeta(buf));
-    }
-    const totalLen = payloads.reduce((s, b) => s + b.length, 0);
-    const buffer = Buffer.alloc(totalLen);
-    let pos = 0;
-    for (const b of payloads) { b.copy(buffer, pos); pos += b.length; }
+    const payloads: Buffer[] = [], ids: number[] = [];
+    for (const doc of documents) { const id = this._takeId(); ids.push(id); payloads.push(this._encode(doc, id)); }
+    const buffer = Buffer.concat(payloads);
     return this._enqueue(async () => {
-      const writeOffset = this.fileSize;
-      await this.fd!.write(buffer, 0, buffer.length, Number(writeOffset));
-      let cur = writeOffset;
-      const ids: number[] = [];
-      for (let i = 0; i < payloads.length; i++) {
-        const meta = metas[i];
-        if (meta.fieldCount === 0) {
-          this.index.delete(meta.docId);
-          this.deleted.add(meta.docId);
-        } else {
-          this.index.set(meta.docId, cur);
-          this.deleted.delete(meta.docId);
-          if (meta.docId >= this._nextId) this._nextId = meta.docId + 1;
-        }
-        ids.push(meta.docId);
-        cur += BigInt(payloads[i].length);
-      }
-      this.fileSize = writeOffset + BigInt(buffer.length);
-      this._contentEnd = this.fileSize;
-      if (this._autoFlush) await this._internalWriteFooter();
+      this._ensureOpen();
+      let cur = await this._append(buffer);
+      payloads.forEach((p, i) => { this.index.set(ids[i], cur); this.deleted.delete(ids[i]); cur += BigInt(p.length); });
+      if (this._autoFlush) await this._writeFooter();
       return ids;
     });
   }
 
   async delete(docId: number): Promise<void> {
-    const tomb = this._encodeTombstone(docId);
+    this._ensureOpen();
+    const tomb = this._format === 2 ? this._recordV2(docId, null) : this._tombV1(docId);
     await this._enqueue(async () => {
-      const writeOffset = this.fileSize;
-      await this.fd!.write(tomb, 0, tomb.length, Number(writeOffset));
-      this.fileSize = writeOffset + BigInt(tomb.length);
-      this._contentEnd = this.fileSize;
+      this._ensureOpen();
+      await this._append(tomb);
       this.index.delete(docId);
       this.deleted.add(docId);
-      if (this._autoFlush) await this._internalWriteFooter();
+      if (this._autoFlush) await this._writeFooter();
     });
   }
 
   async get(docId: number): Promise<Record<string, any> | null> {
     this._ensureOpen();
-    const offset = this.index.get(docId);
-    if (offset === undefined) return null;
-    const header = Buffer.alloc(6);
-    const { bytesRead: hread } = await this.fd!.read(header, 0, header.length, Number(offset));
-    if (hread !== header.length) return null;
-    const docLength = header.readUInt16LE(0);
-    const totalSize = 2 + docLength;
-    const buf = Buffer.alloc(totalSize);
-    const { bytesRead } = await this.fd!.read(buf, 0, totalSize, Number(offset));
-    if (bytesRead !== totalSize) return null;
-    return this._decodeDocument(buf).document;
+    return this._read(docId);
   }
 
   keys(): number[] { return Array.from(this.index.keys()); }
 
+  // ---------- transactions ----------
+
   /** Undo marker: while it exists, the file's committed length is the number it holds. */
   private get _txPath(): string { return this.filePath + '.tx'; }
   private _inTx = false;
+  private _staleMarker = false;
 
   /**
    * Starts a transaction. Every write (footer included) appends at fileSize, so truncating to the
@@ -189,7 +194,7 @@ export class ZPackDatabase {
       const fh = await fsp.open(this._txPath, 'w');
       try { await fh.writeFile(String(this.fileSize)); await fh.sync(); } finally { await fh.close(); }
       try { await this._syncDir(); } // the marker's directory entry is durable before any data write
-      catch (e) { await this._dropMarker().catch(() => {}); throw e; } // never leave a marker behind that later writes do not honor
+      catch (e) { await this._dropMarker().catch(() => {}); throw e; } // never leave a marker that later writes do not honor
       this._inTx = true;
       return {
         fileSize: this.fileSize, contentEnd: this._contentEnd, nextId: this._nextId,
@@ -198,11 +203,10 @@ export class ZPackDatabase {
     });
   }
 
-  /** Makes the transaction's writes durable, then drops the undo marker. */
+  /** Makes the transaction's writes durable (with a current footer), then drops the undo marker. */
   commit(): Promise<void> {
     return this._enqueue(async () => {
-      // a current footer, so the next open finds the committed rows even without close()
-      await this._internalWriteFooter();
+      await this._writeFooter();
       await this.fd!.sync();
       await this._dropMarker();
     });
@@ -228,7 +232,6 @@ export class ZPackDatabase {
     await this._syncDir();
     this._inTx = false;
   }
-  private _staleMarker = false;
 
   /**
    * Syncs the directory so the marker's creation or removal survives a crash. Where directories
@@ -250,105 +253,204 @@ export class ZPackDatabase {
     await fsp.unlink(this._txPath);
   }
 
+  // ---------- internals ----------
+
   private _ensureOpen(): void {
-    if (!this.fd) throw new Error("ZPackDatabase: önce 'open()' çağrılmalı.");
-    if (this._closed) throw new Error("ZPackDatabase: dosya kapalı.");
+    if (this._closed) throw new Error('ZPackDatabase: the file is closed.');
+    if (!this.fd) throw new Error("ZPackDatabase: call 'open()' first.");
     if (this._staleMarker) throw new Error(`ZPackDatabase: could not remove ${this._txPath}; remove it and reopen`);
   }
+
   private _enqueue<T>(taskFn: () => Promise<T>): Promise<T> {
-    this._writeQueue = this._writeQueue.then(taskFn, taskFn);
-    return this._writeQueue;
+    const run = this._writeQueue.then(taskFn, taskFn);
+    this._writeQueue = run.catch(() => {});
+    return run;
   }
 
-  private async _internalWriteFooter(): Promise<void> {
-    const entries = Array.from(this.index.entries());
-    const footerSize = 9 + entries.length * 12;
-    const footer = Buffer.alloc(footerSize + 4);
-    footer.write("ZPCK", 0, "utf8");
-    footer.writeUInt8(this.version, 4);
-    footer.writeUInt32LE(entries.length, 5);
-    let p = 9;
-    for (const [id, off] of entries) {
-      footer.writeUInt32LE(id, p); p += 4;
-      footer.writeUInt32LE(Number(off & 0xffffffffn), p); p += 4;
-      footer.writeUInt32LE(Number((off >> 32n) & 0xffffffffn), p); p += 4;
+  private _takeId(docId?: number): number {
+    const id = docId ?? this._nextId;
+    if (!Number.isInteger(id) || id < 1 || id > MAX_DOC_ID) throw new Error(`ZPack: document id ${id} is out of range (1..${MAX_DOC_ID})`);
+    if (id >= this._nextId) this._nextId = id + 1;
+    return id;
+  }
+
+  private async _append(buf: Buffer): Promise<bigint> {
+    const offset = this.fileSize;
+    await this.fd!.write(buf, 0, buf.length, Number(offset));
+    this.fileSize = offset + BigInt(buf.length);
+    this._contentEnd = this.fileSize;
+    return offset;
+  }
+
+  private _encode(document: Record<string, any>, id: number): Buffer {
+    if (document === null || typeof document !== 'object' || Array.isArray(document)) throw new Error('ZPack: a document must be a plain object');
+    return this._format === 2 ? this._recordV2(id, document) : this._encodeV1(document, id);
+  }
+
+  /** A v2 record; `doc` null is a tombstone. */
+  private _recordV2(id: number, doc: Record<string, any> | null): Buffer {
+    let body: Buffer = Buffer.alloc(0);
+    if (doc !== null) {
+      const json = Buffer.from(JSON.stringify(doc), 'utf8');
+      const packed = this._compression ? zlib.deflateSync(json) : json;
+      body = Buffer.concat([Buffer.from([this._compression ? 1 : 0]), packed]);
     }
-    footer.writeUInt32LE(footerSize, p);
-    const writeOffset = this.fileSize;
-    await this.fd!.write(footer, 0, footer.length, Number(writeOffset));
-    this._contentEnd = writeOffset;
-    this.fileSize = writeOffset + BigInt(footer.length);
+    if (body.length > 0xffffffff) throw new Error('ZPack: a document is larger than 4 GiB');
+    const head = Buffer.alloc(8);
+    head.writeUInt32LE(body.length, 0); head.writeUInt32LE(id, 4);
+    return Buffer.concat([head, body]);
+  }
+
+  private async _read(docId: number): Promise<Record<string, any> | null> {
+    const offset = this.index.get(docId);
+    if (offset === undefined) return null;
+    return this._format === 2 ? this._readV2(offset) : this._readV1(offset);
+  }
+
+  private async _readV2(offset: bigint): Promise<Record<string, any> | null> {
+    const head = Buffer.alloc(8);
+    if ((await this.fd!.read(head, 0, 8, Number(offset))).bytesRead !== 8) return null;
+    const len = head.readUInt32LE(0);
+    if (len === 0) return null;
+    const body = Buffer.alloc(len);
+    if ((await this.fd!.read(body, 0, len, Number(offset) + 8)).bytesRead !== len) return null;
+    const data = body.readUInt8(0) & 1 ? zlib.inflateSync(body.subarray(1)) : body.subarray(1);
+    return JSON.parse(data.toString('utf8'));
   }
 
   private async _writeFooter(): Promise<void> {
-    await this._enqueue(() => this._internalWriteFooter());
+    if (this._format === 1) return this._writeFooterV1();
+    const entries = Array.from(this.index.entries());
+    const payload = Buffer.alloc(9 + entries.length * 12 + 4);
+    MAGIC.copy(payload, 0); payload.writeUInt8(2, 4); payload.writeUInt32LE(entries.length, 5);
+    let p = 9;
+    for (const [id, off] of entries) {
+      payload.writeUInt32LE(id, p); payload.writeUInt32LE(Number(off & 0xffffffffn), p + 4); payload.writeUInt32LE(Number(off >> 32n), p + 8);
+      p += 12;
+    }
+    payload.writeUInt32LE(8 + payload.length, p); // the record's total size: locates it from the file's end
+    const head = Buffer.alloc(8);
+    head.writeUInt32LE(payload.length, 0); head.writeUInt32LE(FOOTER_ID, 4);
+    const offset = this.fileSize;
+    await this.fd!.write(Buffer.concat([head, payload]), 0, 8 + payload.length, Number(offset));
+    this.fileSize = offset + BigInt(8 + payload.length);
+    this._contentEnd = offset;
   }
 
-  private _encodeDocument(document: Record<string, any>, docId?: number): Buffer {
-    let id = docId ?? this._nextId++;
-    if (this._compression) {
-      const dataStr = JSON.stringify(document);
-      const compressed = zlib.deflateSync(dataStr);
-      const buf = Buffer.alloc(6 + compressed.length);
-      buf.writeUInt16LE(4 + compressed.length, 0);
-      buf.writeUInt32LE(id, 2);
-      compressed.copy(buf, 6);
-      return buf;
+  private async _loadFooterV2(): Promise<boolean> {
+    const min = 8 + 9 + 4;
+    if (this.fileSize < BigInt(HEADER_SIZE + min)) return false;
+    const t = Buffer.alloc(4);
+    await this.fd!.read(t, 0, 4, Number(this.fileSize - 4n));
+    const total = BigInt(t.readUInt32LE(0));
+    if (total < BigInt(min) || total > this.fileSize - BigInt(HEADER_SIZE)) return false;
+    const start = this.fileSize - total;
+    const rec = Buffer.alloc(Number(total));
+    await this.fd!.read(rec, 0, rec.length, Number(start));
+    if (rec.readUInt32LE(0) !== rec.length - 8 || rec.readUInt32LE(4) !== FOOTER_ID) return false;
+    const payload = rec.subarray(8);
+    if (!payload.subarray(0, 4).equals(MAGIC) || payload.readUInt8(4) !== 2) return false;
+    const count = payload.readUInt32LE(5);
+    if (9 + count * 12 + 4 !== payload.length) return false;
+    for (let i = 0, p = 9; i < count; i++, p += 12) {
+      this.index.set(payload.readUInt32LE(p), BigInt(payload.readUInt32LE(p + 4)) + (BigInt(payload.readUInt32LE(p + 8)) << 32n));
     }
-    const fieldBuffers: Buffer[] = [];
+    this._contentEnd = start;
+    return true;
+  }
+
+  /** Rebuilds the index by reading every record; a torn record at the end (crash mid-write) is cut off. */
+  private async _scanV2(): Promise<void> {
+    let offset = BigInt(HEADER_SIZE);
+    const head = Buffer.alloc(8);
+    while (offset + 8n <= this.fileSize) {
+      if ((await this.fd!.read(head, 0, 8, Number(offset))).bytesRead < 8) break;
+      const len = BigInt(head.readUInt32LE(0)), id = head.readUInt32LE(4);
+      if (offset + 8n + len > this.fileSize) break;
+      if (id !== FOOTER_ID) {
+        if (len === 0n) { this.index.delete(id); this.deleted.add(id); }
+        else { this.index.set(id, offset); this.deleted.delete(id); }
+      }
+      offset += 8n + len;
+    }
+    if (offset < this.fileSize) {
+      await this.fd!.truncate(Number(offset));
+      this.fileSize = offset;
+    }
+    this._contentEnd = this.fileSize;
+  }
+
+  // ---------- legacy format v1 ----------
+
+  /** Values are stored as text; key, value and record sizes are checked against v1's limits. */
+  private _encodeV1(document: Record<string, any>, id: number): Buffer {
+    const fields: Buffer[] = [];
     for (const [key, value] of Object.entries(document)) {
-      const keyBuf = Buffer.from(String(key), "utf8");
-      const valBuf = Buffer.from(String(value), "utf8");
-      const fb = Buffer.alloc(2 + keyBuf.length + valBuf.length);
-      fb.writeUInt8(keyBuf.length, 0); keyBuf.copy(fb, 1);
-      fb.writeUInt8(valBuf.length, 1 + keyBuf.length); valBuf.copy(fb, 2 + keyBuf.length);
-      fieldBuffers.push(fb);
+      if (value == null) continue;
+      const k = Buffer.from(String(key), 'utf8');
+      const v = Buffer.from(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
+      if (k.length > 255 || v.length > 255) throw new Error(`ZPack: field "${key}" is too long for a legacy (v1) file (255 bytes); run vacuum() to upgrade the file`);
+      const f = Buffer.alloc(2 + k.length + v.length);
+      f.writeUInt8(k.length, 0); k.copy(f, 1); f.writeUInt8(v.length, 1 + k.length); v.copy(f, 2 + k.length);
+      fields.push(f);
     }
-    const payloadSize = 4 + fieldBuffers.reduce((s, b) => s + b.length, 0);
-    const buf = Buffer.alloc(2 + payloadSize);
-    buf.writeUInt16LE(payloadSize, 0); buf.writeUInt32LE(id, 2);
-    let offset = 6;
-    for (const b of fieldBuffers) { b.copy(buf, offset); offset += b.length; }
+    const size = 4 + fields.reduce((s, b) => s + b.length, 0);
+    if (size > 0xffff) throw new Error('ZPack: a document is too large for a legacy (v1) file (64 KiB); run vacuum() to upgrade the file');
+    if (size === 4) throw new Error('ZPack: a legacy (v1) file cannot store an empty document; run vacuum() to upgrade the file');
+    const buf = Buffer.alloc(2 + size);
+    buf.writeUInt16LE(size, 0); buf.writeUInt32LE(id, 2);
+    let o = 6;
+    for (const f of fields) { f.copy(buf, o); o += f.length; }
     return buf;
   }
 
-  private _decodeDocument(buf: Buffer): { docId: number; fieldCount: number; document: Record<string, any> } {
-    const payloadSize = buf.readUInt16LE(0);
-    const docId = buf.readUInt32LE(2);
-    if (this._compression && payloadSize > 4) {
-      try {
-        const decompressed = zlib.inflateSync(buf.subarray(6));
-        return { docId, fieldCount: 1, document: JSON.parse(decompressed.toString()) };
-      } catch (e) { }
-    }
-    let p = 6; const end = 2 + payloadSize; const obj: Record<string, any> = {}; let fields = 0;
-    while (p < end) {
-      if (p + 1 > end) break;
-      const klen = buf.readUInt8(p); p += 1;
-      if (p + klen > end) break;
-      const key = buf.toString("utf8", p, p + klen); p += klen;
-      if (p + 1 > end) break;
-      const vlen = buf.readUInt8(p); p += 1;
-      if (p + vlen > end) break;
-      const val = buf.toString("utf8", p, p + vlen); p += vlen;
-      obj[key] = val; fields += 1;
-    }
-    return { docId, fieldCount: fields, document: obj };
-  }
-
-  private _encodeTombstone(docId: number): Buffer {
+  private _tombV1(docId: number): Buffer {
     const buf = Buffer.alloc(6);
     buf.writeUInt16LE(4, 0); buf.writeUInt32LE(docId, 2);
     return buf;
   }
 
-  private _peekDocMeta(encodedBuf: Buffer): { docId: number; fieldCount: number } {
-    const payloadSize = encodedBuf.readUInt16LE(0);
-    const docId = encodedBuf.readUInt32LE(2);
-    return { docId, fieldCount: payloadSize > 4 ? 1 : 0 };
+  private async _readV1(offset: bigint): Promise<Record<string, any> | null> {
+    const header = Buffer.alloc(2);
+    if ((await this.fd!.read(header, 0, 2, Number(offset))).bytesRead !== 2) return null;
+    const end = 2 + header.readUInt16LE(0);
+    const buf = Buffer.alloc(end);
+    if ((await this.fd!.read(buf, 0, end, Number(offset))).bytesRead !== end) return null;
+    if (end > 6) {
+      // legacy compressed records hold deflated JSON
+      try { return JSON.parse(zlib.inflateSync(buf.subarray(6)).toString()); } catch { /* a field record */ }
+    }
+    let p = 6; const obj: Record<string, any> = {};
+    while (p < end) {
+      const klen = buf.readUInt8(p); p += 1;
+      if (p + klen > end) break;
+      const key = buf.toString('utf8', p, p + klen); p += klen;
+      if (p + 1 > end) break;
+      const vlen = buf.readUInt8(p); p += 1;
+      if (p + vlen > end) break;
+      obj[key] = buf.toString('utf8', p, p + vlen); p += vlen;
+    }
+    return obj;
   }
 
-  private async _tryLoadIndexFromFooter(): Promise<boolean> {
+  private async _writeFooterV1(): Promise<void> {
+    const entries = Array.from(this.index.entries());
+    const footerSize = 9 + entries.length * 12;
+    const footer = Buffer.alloc(footerSize + 4);
+    footer.write('ZPCK', 0, 'utf8'); footer.writeUInt8(1, 4); footer.writeUInt32LE(entries.length, 5);
+    let p = 9;
+    for (const [id, off] of entries) {
+      footer.writeUInt32LE(id, p); footer.writeUInt32LE(Number(off & 0xffffffffn), p + 4); footer.writeUInt32LE(Number(off >> 32n), p + 8);
+      p += 12;
+    }
+    footer.writeUInt32LE(footerSize, p);
+    const offset = this.fileSize;
+    await this.fd!.write(footer, 0, footer.length, Number(offset));
+    this._contentEnd = offset;
+    this.fileSize = offset + BigInt(footer.length);
+  }
+
+  private async _loadFooterV1(): Promise<boolean> {
     if (this.fileSize < 13n) return false;
     const sizeBuf = Buffer.alloc(4);
     await this.fd!.read(sizeBuf, 0, 4, Number(this.fileSize - 4n));
@@ -357,45 +459,44 @@ export class ZPackDatabase {
     const footerStart = this.fileSize - 4n - BigInt(footerSize);
     const footer = Buffer.alloc(footerSize);
     await this.fd!.read(footer, 0, footerSize, Number(footerStart));
-    if (footer.toString("utf8", 0, 4) !== "ZPCK" || footer.readUInt8(4) !== this.version) return false;
+    if (footer.toString('utf8', 0, 4) !== 'ZPCK' || footer.readUInt8(4) !== 1) return false;
     const count = footer.readUInt32LE(5);
-    let p = 9;
-    this.index.clear();
-    for (let i = 0; i < count; i++) {
-      const id = footer.readUInt32LE(p); p += 4;
-      const lo = footer.readUInt32LE(p); p += 4;
-      const hi = footer.readUInt32LE(p); p += 4;
-      this.index.set(id, (BigInt(hi) << 32n) + BigInt(lo));
+    if (9 + count * 12 !== footerSize) return false;
+    for (let i = 0, p = 9; i < count; i++, p += 12) {
+      this.index.set(footer.readUInt32LE(p), (BigInt(footer.readUInt32LE(p + 8)) << 32n) + BigInt(footer.readUInt32LE(p + 4)));
     }
     this._contentEnd = footerStart;
     return true;
   }
 
-  private async _scanAndRebuildIndex(): Promise<void> {
-    this.index.clear(); this.deleted.clear();
-    let offset = 0n; const headerBuf = Buffer.alloc(2);
-    while (offset + 2n <= this.fileSize) {
-      const { bytesRead } = await this.fd!.read(headerBuf, 0, 2, Number(offset));
-      if (bytesRead < 2) break;
+  private async _scanV1(): Promise<void> {
+    let offset = 0n; const headerBuf = Buffer.alloc(6);
+    while (offset + 6n <= this.fileSize) {
+      if ((await this.fd!.read(headerBuf, 0, 6, Number(offset))).bytesRead < 6) break;
       const payloadSize = headerBuf.readUInt16LE(0);
-      const idBuf = Buffer.alloc(4);
-      await this.fd!.read(idBuf, 0, 4, Number(offset + 2n));
-      const docId = idBuf.readUInt32LE(0);
-      if (payloadSize === 4) this.index.delete(docId);
-      else this.index.set(docId, offset);
+      const docId = headerBuf.readUInt32LE(2);
+      if (payloadSize === 4) { this.index.delete(docId); this.deleted.add(docId); }
+      else { this.index.set(docId, offset); this.deleted.delete(docId); }
       offset += BigInt(2 + payloadSize);
     }
   }
 }
 
 /**
- * ZPackAdapter: IDatabase Implementation
+ * ZPackAdapter: the IDatabase implementation over a ZPack file.
+ *
+ * Each row is one document `{ t: table, i: rowId, d: row }` (legacy files: flat text fields with
+ * `t` and `_id`). Updates rewrite the row's document under the same document id, so the file
+ * never holds two live versions of a row.
  */
+interface Loc { table: string; id: number; row: Record<string, any> }
+
 export class ZPackAdapter extends IDatabase {
   private db: ZPackDatabase;
   private initPromise: Promise<void>;
   private tableMaxId: Map<string, number> = new Map();
-  private keyIndex: Map<string, Map<number, bigint>> = new Map();
+  /** table -> row id -> document id in the file */
+  private keyIndex: Map<string, Map<number, number>> = new Map();
   private rowCache: Map<string, Map<number, any>> = new Map();
   private secondary: Map<string, Map<string, Map<string, Set<number>>>> = new Map();
   private indexedFields: Map<string, Set<string>> = new Map();
@@ -404,13 +505,10 @@ export class ZPackAdapter extends IDatabase {
 
   constructor(config: ZPackConfig) {
     super();
-    this.db = new ZPackDatabase(config.path, { autoFlush: !!config.autoFlush, compression: !!config.cache });
-    if (config.indexFields) {
-      for (const [table, fields] of Object.entries(config.indexFields)) {
-        this.indexedFields.set(table, new Set(fields));
-      }
-    }
+    this.db = new ZPackDatabase(config.path, { autoFlush: !!config.autoFlush, compression: !!config.compression });
+    for (const [table, fields] of Object.entries(config.indexFields ?? {})) this.indexedFields.set(table, new Set(fields));
     this.initPromise = this._init();
+    this.initPromise.catch(() => {}); // reported by every operation instead
   }
 
   /**
@@ -434,84 +532,112 @@ export class ZPackAdapter extends IDatabase {
     return res;
   }
 
+  /** The file's format version: 2, or 1 for a legacy file (upgrade it with `vacuum()`). */
+  async format(): Promise<1 | 2> { await this.initPromise; return this.db.format; }
+
   private async _init(): Promise<void> {
     await this.db.open();
-    for (const physicalDocId of this.db.keys()) {
-      const doc = await this.db.get(physicalDocId);
-      if (!doc || !doc.t || isNaN(Number(doc._id))) continue;
-      const table = String(doc.t), idNum = Number(doc._id);
-      await this.ensureTable(table);
-      this.keyIndex.get(table)!.set(idNum, BigInt(physicalDocId));
-      if (idNum > (this.tableMaxId.get(table) || 0)) this.tableMaxId.set(table, idNum);
-      this._updateSecondaryIndex(table, idNum, doc);
+    for (const docId of this.db.keys()) {
+      const loc = ZPackAdapter._parse(await this.db.get(docId));
+      if (!loc) continue;
+      this._table(loc.table);
+      this.keyIndex.get(loc.table)!.set(loc.id, docId);
+      if (loc.id > (this.tableMaxId.get(loc.table) || 0)) this.tableMaxId.set(loc.table, loc.id);
+      this._updateSecondaryIndex(loc.table, loc.id, loc.row);
     }
+  }
+
+  /** A stored document as table, row id and row (with `_id`); null for anything else. */
+  private static _parse(doc: Record<string, any> | null): Loc | null {
+    if (!doc || typeof doc.t !== 'string') return null;
+    if ('_id' in doc) { // legacy flat document
+      const id = Number(doc._id);
+      if (!Number.isSafeInteger(id)) return null;
+      const { t, _id, ...rest } = doc;
+      return { table: t, id, row: { _id: id, ...rest } };
+    }
+    if (!Number.isSafeInteger(doc.i) || doc.d === null || typeof doc.d !== 'object') return null;
+    return { table: doc.t, id: doc.i, row: { _id: doc.i, ...doc.d } };
+  }
+
+  /** The document stored for a row (legacy files: the flat text shape they always used). */
+  private _doc(table: string, id: number, row: Record<string, any>): Record<string, any> {
+    const { _id, ...data } = row;
+    if (this.db.format === 1) {
+      const { t: _ignored, ...rest } = data; // a field named t cannot be stored in a legacy file
+      return { t: table, _id: String(id), ...rest };
+    }
+    return { t: table, i: id, d: data };
+  }
+
+  /** A row as it reads back from the file: JSON types (Dates as ISO text, undefined left out). */
+  private _norm(row: Record<string, any>): Record<string, any> {
+    const r = JSON.parse(JSON.stringify(row));
+    if (this.db.format === 1) { // legacy files hold text
+      for (const k of Object.keys(r)) {
+        if (k === '_id') continue;
+        if (r[k] == null) delete r[k];
+        else if (typeof r[k] !== 'string') r[k] = JSON.stringify(r[k]);
+      }
+    }
+    return r;
   }
 
   private async _execute<T>(fn: () => Promise<T>): Promise<T> {
-    if (this._isClosing) throw new Error("ZPack: Adaptör kapanıyor.");
-    
+    if (this._isClosing) throw new Error('ZPack: the adapter is closing.');
     const next = this._executing.then(async () => {
-        if (this._isClosing) return;
-        await this.initPromise;
-        return fn();
+      await this.initPromise;
+      return fn();
     });
     this._executing = next.catch(() => {});
-    return next as Promise<T>;
+    return next;
   }
 
-  // --- INTERNAL RAW METHODS (No Queue) to prevent deadlocks ---
-
-  private async _rawSelect<T = any>(table: string, where: Record<string, any> | null = null): Promise<T[]> {
-    await this.ensureTable(table);
-    if (where && Object.keys(where).length === 1) {
-      const field = Object.keys(where)[0];
-      const value = plainEq(where, field);
-      const index = value != null ? this.secondary.get(table)?.get(field) : undefined;
-      if (index) {
-        const matches = index.get(ZPackAdapter._ixk(value));
-        if (matches) {
-          const m = matcher(where); // same predicate as a scan
-          const results: T[] = [];
-          for (const logicalId of matches) {
-            const physicalId = this.keyIndex.get(table)!.get(logicalId);
-            if (physicalId !== undefined) {
-              const doc = await this.db.get(Number(physicalId));
-              if (doc && m(doc)) results.push(doc as unknown as T);
-            }
-          }
-          return results;
-        }
-        return [];
-      }
-    }
-    const results: T[] = [];
-    const m = matcher(where);
-    for (const [logicalId, physicalId] of this.keyIndex.get(table)!.entries()) {
-      let row = this.rowCache.get(table)!.get(logicalId);
-      if (!row) {
-        const doc = await this.db.get(Number(physicalId));
-        if (!doc) continue;
-        row = doc;
-        this.rowCache.get(table)!.set(logicalId, row);
-      }
-      if (m(row)) results.push({ ...row } as unknown as T);
-    }
-    return results;
-  }
-
-  async ensureTable(table: string): Promise<void> {
+  private _table(table: string): void {
     if (!this.tableMaxId.has(table)) {
       this.tableMaxId.set(table, 0);
-      this.keyIndex.set(table, new Map<number, bigint>());
+      this.keyIndex.set(table, new Map());
       this.rowCache.set(table, new Map());
       this.secondary.set(table, new Map());
     }
   }
 
+  async ensureTable(table: string): Promise<void> { this._table(table); }
+
+  private async _rowAt(table: string, id: number): Promise<Record<string, any> | null> {
+    const cached = this.rowCache.get(table)!.get(id);
+    if (cached) return cached;
+    const docId = this.keyIndex.get(table)!.get(id);
+    if (docId === undefined) return null;
+    const loc = ZPackAdapter._parse(await this.db.get(docId));
+    if (!loc) return null;
+    this.rowCache.get(table)!.set(id, loc.row);
+    return loc.row;
+  }
+
+  /** Matching rows (copies). An equality on an indexed field reads only its candidates. */
+  private async _rawSelect(table: string, where: Record<string, any> | null = null): Promise<any[]> {
+    this._table(table);
+    const m = matcher(where);
+    let ids: Iterable<number> = [...this.keyIndex.get(table)!.keys()];
+    if (where && Object.keys(where).length === 1) {
+      const field = Object.keys(where)[0];
+      const value = plainEq(where, field);
+      const index = value != null ? this.secondary.get(table)?.get(field) : undefined;
+      if (index) ids = [...(index.get(ZPackAdapter._ixk(value)) ?? [])];
+    }
+    const out: any[] = [];
+    for (const id of ids) {
+      const row = await this._rowAt(table, id);
+      if (row && m(row)) out.push(structuredClone(row)); // same predicate as a scan
+    }
+    return out;
+  }
+
   /** Index key of a value: Dates as ISO text, as they are stored and as the matcher compares them. */
   private static _ixk(v: any): string { return v instanceof Date ? v.toISOString() : String(v); }
 
-  private _updateSecondaryIndex(table: string, logicalId: number, data: any, oldData: any = null): void {
+  private _updateSecondaryIndex(table: string, id: number, data: any, oldData: any = null): void {
     const fields = this.indexedFields.get(table);
     if (!fields) return;
     const tableIndex = this.secondary.get(table)!;
@@ -519,149 +645,122 @@ export class ZPackAdapter extends IDatabase {
       if (!tableIndex.has(field)) tableIndex.set(field, new Map());
       const fieldMap = tableIndex.get(field)!;
       // null/missing is never indexed, so the text 'null' only finds rows that hold it
-      if (oldData && oldData[field] != null) fieldMap.get(ZPackAdapter._ixk(oldData[field]))?.delete(logicalId);
+      if (oldData && oldData[field] != null) fieldMap.get(ZPackAdapter._ixk(oldData[field]))?.delete(id);
       if (data[field] != null) {
-        const newVal = ZPackAdapter._ixk(data[field]);
-        if (!fieldMap.has(newVal)) fieldMap.set(newVal, new Set());
-        fieldMap.get(newVal)!.add(logicalId);
+        const key = ZPackAdapter._ixk(data[field]);
+        if (!fieldMap.has(key)) fieldMap.set(key, new Set());
+        fieldMap.get(key)!.add(id);
       }
     }
   }
 
-  private _coerce(table: string, data: any, id: number): Record<string, string> {
-    const out: Record<string, string> = { t: table, _id: String(id) };
-    for (const [k, v] of Object.entries(data || {})) {
-      if (k === 't' || k === '_id' || v == null) continue; // null is stored as missing, never as the text 'null'
-      out[k] = typeof v === 'string' ? v : v instanceof Date ? v.toISOString() : JSON.stringify(v);
-    }
-    return out;
+  /** Writes a new row; returns it as stored. */
+  private async _put(table: string, data: Record<string, any>): Promise<Record<string, any>> {
+    this._table(table);
+    const id = (this.tableMaxId.get(table) || 0) + 1;
+    const row = this._norm({ ...data, _id: id });
+    const docId = await this.db.insert(this._doc(table, id, row));
+    this.tableMaxId.set(table, id);
+    this.keyIndex.get(table)!.set(id, docId);
+    this.rowCache.get(table)!.set(id, row);
+    this._updateSecondaryIndex(table, id, row);
+    return row;
   }
 
-  // --- PUBLIC METHODS (With Queue) ---
+  /** Rewrites an existing row under its document id. */
+  private async _replace(table: string, old: Record<string, any>, next: Record<string, any>): Promise<void> {
+    const id = Number(old._id);
+    const row = this._norm({ ...next, _id: id });
+    await this.db.insert(this._doc(table, id, row), this.keyIndex.get(table)!.get(id));
+    this.rowCache.get(table)!.set(id, row);
+    this._updateSecondaryIndex(table, id, row, old);
+  }
+
+  // ---------- public API ----------
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
-    return this._execute(async () => applyOptions(await this._rawSelect<T>(table, where), options));
+    return this._execute(async () => applyOptions(await this._rawSelect(table, where), options) as T[]);
   }
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const res = await this.select<T>(table, where, { ...options, limit: 1 });
-    return res[0] || null;
+    return res[0] ?? null;
+  }
+
+  async count(table: string, where: Record<string, any> | null = null): Promise<number> {
+    return this._execute(async () => {
+      if (!where || !Object.keys(where).some(k => where[k] !== undefined)) { this._table(table); return this.keyIndex.get(table)!.size; }
+      return (await this._rawSelect(table, where)).length;
+    });
   }
 
   async insert(table: string, data: Record<string, any>): Promise<number> {
-    return this._execute(async () => {
-      await this.ensureTable(table);
-      await this.runHooks('beforeInsert', table, data);
-      const nextId = (this.tableMaxId.get(table) || 0) + 1;
-      const record = this._coerce(table, data, nextId);
-      const physicalId = await this.db.insert(record);
-      this.tableMaxId.set(table, nextId);
-      this.keyIndex.get(table)!.set(nextId, BigInt(physicalId));
-      const fullRow = { _id: nextId, ...data };
-      this.rowCache.get(table)!.set(nextId, fullRow);
-      this._updateSecondaryIndex(table, nextId, fullRow);
-      await this.runHooks('afterInsert', table, fullRow);
-      return nextId;
-    });
+    await this.runHooks('beforeInsert', table, data);
+    const row = await this._execute(() => this._put(table, data));
+    await this.runHooks('afterInsert', table, structuredClone(row));
+    return row._id;
   }
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
-    return this._execute(async () => {
+    await this.runHooks('beforeUpdate', table, { data, where });
+    const affected = await this._execute(async () => {
       const rows = await this._rawSelect(table, where);
-      for (const row of rows) {
-        const logicalId = Number((row as any)._id);
-        await this.runHooks('beforeUpdate', table, { old: row, new: data });
-        const merged = { ...row, ...data };
-        const record = this._coerce(table, merged, logicalId);
-        const physicalId = await this.db.insert(record);
-        this.keyIndex.get(table)!.set(logicalId, BigInt(physicalId));
-        this.rowCache.get(table)!.set(logicalId, merged);
-        this._updateSecondaryIndex(table, logicalId, merged, row);
-        await this.runHooks('afterUpdate', table, merged);
-      }
+      for (const row of rows) await this._replace(table, row, { ...row, ...data });
       return rows.length;
     });
+    await this.runHooks('afterUpdate', table, { affected });
+    return affected;
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
-    return this._execute(async () => {
+    await this.runHooks('beforeDelete', table, where);
+    const affected = await this._execute(async () => {
       const rows = await this._rawSelect(table, where);
       for (const row of rows) {
-        const logicalId = Number((row as any)._id);
-        await this.runHooks('beforeDelete', table, row);
-        const physicalId = this.keyIndex.get(table)!.get(logicalId);
-        if (physicalId !== undefined) {
-          await this.db.delete(Number(physicalId));
-          this.keyIndex.get(table)!.delete(logicalId);
-          this.rowCache.get(table)!.delete(logicalId);
-          this._updateSecondaryIndex(table, logicalId, {}, row);
-        }
-        await this.runHooks('afterDelete', table, row);
+        const id = Number(row._id);
+        const docId = this.keyIndex.get(table)!.get(id);
+        if (docId === undefined) continue;
+        await this.db.delete(docId);
+        this.keyIndex.get(table)!.delete(id);
+        this.rowCache.get(table)!.delete(id);
+        this._updateSecondaryIndex(table, id, {}, row);
       }
       return rows.length;
     });
+    await this.runHooks('afterDelete', table, { affected });
+    return affected;
   }
 
+  /** Upsert with the same hooks and results as every other adapter (update count, or the new id). */
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    return this._execute(async () => {
-        const existing = await this._rawSelect(table, where);
-        if (existing.length > 0) {
-            // Update logic here directly using _raw logic
-            const row = existing[0];
-            const logicalId = Number((row as any)._id);
-            const merged = { ...row, ...data };
-            const record = this._coerce(table, merged, logicalId);
-            const physicalId = await this.db.insert(record);
-            this.keyIndex.get(table)!.set(logicalId, BigInt(physicalId));
-            this.rowCache.get(table)!.set(logicalId, merged);
-            this._updateSecondaryIndex(table, logicalId, merged, row);
-            return logicalId;
-        } else {
-            // Insert logic here directly
-            const nextId = (this.tableMaxId.get(table) || 0) + 1;
-            const record = this._coerce(table, { ...where, ...data }, nextId);
-            const physicalId = await this.db.insert(record);
-            this.tableMaxId.set(table, nextId);
-            this.keyIndex.get(table)!.set(nextId, BigInt(physicalId));
-            const fullRow = { _id: nextId, ...where, ...data };
-            this.rowCache.get(table)!.set(nextId, fullRow);
-            this._updateSecondaryIndex(table, nextId, fullRow);
-            return nextId;
-        }
-    });
+    const ex = await this.selectOne(table, where);
+    return ex ? this.update(table, data, where) : this.insert(table, { ...where, ...data });
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
+    if (!dataArray.length) return 0;
     await this.prepareBulk(table, dataArray);
-    const count = await this._execute(async () => {
-        for (const d of dataArray) {
-            const nextId = (this.tableMaxId.get(table) || 0) + 1;
-            const record = this._coerce(table, d, nextId);
-            const physicalId = await this.db.insert(record);
-            this.tableMaxId.set(table, nextId);
-            this.keyIndex.get(table)!.set(nextId, BigInt(physicalId));
-            const fullRow = { _id: nextId, ...d };
-            this.rowCache.get(table)!.set(nextId, fullRow);
-            this._updateSecondaryIndex(table, nextId, fullRow);
-        }
-        return dataArray.length;
+    const rows = await this._execute(async () => {
+      const out: Record<string, any>[] = [];
+      for (const d of dataArray) out.push(await this._put(table, d));
+      return out;
     });
-    await this.finishBulk(table, dataArray);
-    return count;
+    await this.finishBulk(table, rows.map(r => structuredClone(r)));
+    return rows.length;
   }
 
+  /** Atomic per row (queued). Like the other adapters, increment runs no hooks. */
   async increment(table: string, incs: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
     return this._execute(async () => {
       const rows = await this._rawSelect(table, where);
       for (const row of rows) {
-        const logicalId = Number((row as any)._id);
-        const merged = { ...row };
-        for (const [f, v] of Object.entries(incs)) merged[f] = (Number(merged[f]) || 0) + v;
-        const record = this._coerce(table, merged, logicalId);
-        const physicalId = await this.db.insert(record);
-        this.keyIndex.get(table)!.set(logicalId, BigInt(physicalId));
-        this.rowCache.get(table)!.set(logicalId, merged);
-        this._updateSecondaryIndex(table, logicalId, merged, row);
+        const next = { ...row };
+        for (const [f, v] of Object.entries(incs)) {
+          const n = (Number(next[f]) || 0) + v;
+          if (!Number.isFinite(n)) throw new Error(`increment of "${f}" in "${table}" is not a finite number`);
+          next[f] = n;
+        }
+        await this._replace(table, row, next);
       }
       return rows.length;
     });
@@ -673,18 +772,30 @@ export class ZPackAdapter extends IDatabase {
     return this.increment(table, incs, where);
   }
 
-  async vacuum(): Promise<void> { 
+  /** Rewrites the file without deleted rows and old versions; a legacy file becomes format v2. */
+  async vacuum(): Promise<void> {
     return this._execute(async () => {
-        await this.db.vacuum(); 
+      const legacy = this.db.format === 1;
+      await this.db.vacuum();
+      if (!legacy) return;
+      // the rewritten file is v2: store every row in the v2 document shape, then compact again
+      for (const [table, ids] of this.keyIndex) {
+        for (const [id, docId] of ids) {
+          const row = await this._rowAt(table, id);
+          if (row) await this.db.insert(this._doc(table, id, row), docId);
+        }
+      }
+      await this.db.vacuum();
     });
   }
 
+  /** Waits for queued work, writes the index footer and closes the file; errors are thrown. */
   async close(): Promise<void> {
+    if (this._isClosing) return;
     this._isClosing = true;
-    try {
-        await this._executing;
-        await this.db.close();
-    } catch (e) {}
+    await this._executing;
+    try { await this.initPromise; } catch { return; } // never opened: nothing to close
+    await this.db.close();
   }
 }
 

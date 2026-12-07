@@ -1,5 +1,5 @@
 import { Command } from 'commander';
-import chalk from 'chalk';
+import { color as chalk } from '../utils/term';
 import { getDatabase } from '../utils/config';
 
 export const replCommand = new Command().name('repl');
