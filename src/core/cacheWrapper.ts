@@ -86,25 +86,24 @@ export class CacheWrapper extends IDatabase {
         connectTimeout: options.connectTimeout || 5000,
         ...(options.ssl && { tls: true, ...(typeof options.ssl === 'object' && options.ssl) }),
       },
-      username: options.username,
-      password: options.password,
+      // a URL carries its own credentials: never send another endpoint's to it
+      ...(!(options.url || options.uri) && { username: options.username, password: options.password }),
       database: options.db || 0,
     };
 
-    const { createClient } = require('redis');
-    this.redisClient = createClient(redisConfig) as RedisClientType;
     this.ttl = (options.ttl || 300000) / 1000;
     this.keyPrefix = options.keyPrefix || 'db_cache:';
 
-    this.redisClient.on('error', () => {
-      this.redisAvailable = false;
-    });
-
-    this.redisClient.on('ready', () => {
-      this.redisAvailable = true;
-    });
-
     try {
+      // inside the try: a malformed URL throws here, and the cache falls back to memory
+      const { createClient } = require('redis');
+      this.redisClient = createClient(redisConfig) as RedisClientType;
+      this.redisClient.on('error', () => {
+        this.redisAvailable = false;
+      });
+      this.redisClient.on('ready', () => {
+        this.redisAvailable = true;
+      });
       await this.redisClient.connect();
       this.redisAvailable = true;
     } catch (error) {

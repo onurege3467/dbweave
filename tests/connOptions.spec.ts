@@ -142,7 +142,44 @@ describe('connection options', () => {
   test('redis cache: url, username and tls are passed', async () => {
     new CacheWrapper({} as any, { type: 'redis', url: 'rediss://u:p@h:6380', username: 'u', ssl: { servername: 'h' } });
     await flush();
-    expect(calls.redis[0]).toMatchObject({ url: 'rediss://u:p@h:6380', username: 'u', socket: { tls: true, servername: 'h' } });
+    expect(calls.redis[0]).toMatchObject({ url: 'rediss://u:p@h:6380', socket: { tls: true, servername: 'h' } });
+    expect('username' in calls.redis[0]).toBe(false); // the URL's credentials only
+  });
+
+  test('pg: sslnegotiation from the URL survives an explicit ssl', async () => {
+    new PostgreSQLDatabase({ url: 'postgresql://h/d?sslmode=require&sslnegotiation=direct', ssl: true });
+    await flush();
+    expect(calls.pg[0]).toMatchObject({ connectionString: 'postgresql://h/d', ssl: true, sslnegotiation: 'direct' });
+  });
+
+  test('mongodb: ssl turns off URL options that skip certificate checks', () => {
+    new MongoDBDatabase({ url: 'mongodb://h/?tlsAllowInvalidCertificates=true', ssl: true });
+    expect(calls.mongo[0]).toMatchObject({ tls: true, tlsInsecure: false, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false });
+    calls.mongo = [];
+    new MongoDBDatabase({ url: 'mongodb://h', ssl: { tlsAllowInvalidHostnames: true } }); // an explicit opt-out stays
+    expect(calls.mongo[0].tlsAllowInvalidHostnames).toBe(true);
+  });
+
+  test('redis adapter: with a URL no separate credentials are sent', async () => {
+    const db = new RedisDatabase({ url: 'rediss://new-host', username: 'old', password: 'old-secret' });
+    await (db as any)._ensureConnection();
+    expect(calls.redis[0].username).toBeUndefined();
+    expect(calls.redis[0].password).toBeUndefined();
+  });
+
+  test('redis cache: a malformed URL falls back to memory instead of rejecting', async () => {
+    const redis = require('redis');
+    const orig = redis.createClient;
+    redis.createClient = () => { throw new TypeError('Invalid URL'); };
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const inner = { select: async () => [{ a: 1 }] } as any;
+      const c = new CacheWrapper(inner, { type: 'redis', url: 'not a url' });
+      await flush(); await flush();
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(await c.select('t')).toEqual([{ a: 1 }]);
+    } finally { redis.createClient = orig; process.off('unhandledRejection', unhandled); }
   });
 
   test('types: every connection option is accepted in createDatabase options', () => {

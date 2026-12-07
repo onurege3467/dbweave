@@ -34,8 +34,8 @@ export class RedisDatabase extends IDatabase {
         reconnectStrategy: false,
         ...(this.config.ssl && { tls: true, ...(typeof this.config.ssl === 'object' && this.config.ssl) }),
       } as any,
-      username: this.config.username,
-      password: this.config.password,
+      // a URL carries its own credentials: never send another endpoint's to it
+      ...(!(this.config.url || this.config.uri) && { username: this.config.username, password: this.config.password }),
       database: Number(this.config.database) || 0,
     }) as RedisClientType;
     this._connectionPromise = this.client.connect().then(() => { this._isReady = true; });

@@ -14,6 +14,12 @@ const withoutTls = (url: string): string => {
   return url.slice(0, q) + (rest ? '?' + rest : '');
 };
 
+/** The URL's `sslnegotiation` (e.g. `direct`), kept as a client option when its TLS parameters are dropped. */
+const negotiation = (url: string): { sslnegotiation?: 'postgres' | 'direct' } => {
+  const q = url.indexOf('?'), v = q < 0 ? null : new URLSearchParams(url.slice(q + 1)).get('sslnegotiation');
+  return v === 'direct' || v === 'postgres' ? { sslnegotiation: v } : {};
+};
+
 /** Quotes a Postgres identifier. */
 const qi = (id: string | undefined) => '"' + String(id).replace(/"/g, '""') + '"';
 
@@ -31,7 +37,7 @@ export class PostgreSQLDatabase extends IDatabase {
       try {
         const url = config.url || config.uri;
         const conn = (database?: string) => url
-          ? (config.ssl !== undefined ? { connectionString: withoutTls(url), ssl: config.ssl } : { connectionString: url })
+          ? (config.ssl !== undefined ? { connectionString: withoutTls(url), ssl: config.ssl, ...negotiation(url) } : { connectionString: url })
           : { host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database, ssl: config.ssl };
         // with a URL the database is the one it names, which must exist
         if (!url) {

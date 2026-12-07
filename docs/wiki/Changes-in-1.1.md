@@ -8,6 +8,7 @@
 - `url` / `uri` now work for mysql and postgres (they were ignored).
 - MongoDB sends `username` / `password` from a host/port config; 1.1.0 connected without them.
 - Redis (adapter and cache) sends `username`; the cache also accepts `url`.
+- With a `url`, Redis no longer adds a separate `username` / `password`: put credentials in the URL. `ssl` on Mongo also overrides URL options that would skip certificate checks.
 
 ## Safer files
 

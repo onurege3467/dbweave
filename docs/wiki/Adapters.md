@@ -57,7 +57,7 @@ Every network adapter (mysql, postgres, mongodb, redis, and the redis cache) tak
 
 - `ssl`: `true` turns TLS on with certificate checks; an object is handed to the driver as its TLS options (`{ rejectUnauthorized: false }`, `{ ca }`, Mongo's `{ tlsCAFile }`). Hosted servers such as Neon, PlanetScale, Atlas and Upstash need it.
 - `url` (or `uri`): a connection string used instead of host/port/credentials. For mysql and postgres the database is the one it names and is not created for you.
-- `username` / `password`: sent by every adapter, Mongo and Redis included.
+- `username` / `password`: sent by every adapter, Mongo and Redis included, when no `url` is given. A URL carries its own credentials; separate ones are not added to it.
 
 ```ts
 { adapter: 'postgres', config: { host: 'ep-xxx.neon.tech', port: 5432, username, password, database: 'app', ssl: true } }
