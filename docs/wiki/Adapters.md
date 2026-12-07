@@ -30,10 +30,18 @@ Same model as `json`, stored in TOON: a compact, human-readable format that writ
 ## zpack
 
 ```ts
-{ adapter: 'zpack', config: { path: './data.zpack', autoFlush: false, indexFields: { users: ['email'] } } }
+{ adapter: 'zpack', config: { path: './data.zpack', autoFlush: false, compression: false, indexFields: { users: ['email'] } } }
 ```
 
-An append-only binary log with an index footer. Updates append a new version of the row; `vacuum()` rewrites the file without old versions. `indexFields` keeps in-memory secondary indexes for fast equality lookups. `autoFlush: true` writes the index footer after every write (slower, but the file is always ready to open fast). Field values are stored as text.
+An append-only binary log with an index footer. Each row is one JSON document, so values keep their types (numbers, booleans, arrays, objects) across reopen, and keys, values and rows have no small size limits (a row can be up to 4 GiB).
+
+- An update appends the row again under the same document id; `vacuum()` rewrites the file without old versions.
+- `indexFields` keeps in-memory secondary indexes for fast equality lookups.
+- `autoFlush: true` writes the index footer after every write (slower, but the file is always ready to open fast).
+- `compression: true` deflates each new row. It is independent of `cache`, and a file can mix compressed and plain rows.
+- A torn record at the end of the file (crash mid-write) is cut off on the next open.
+
+**Format versions.** Files written by 1.1+ start with a `ZPK2` header (format 2). Files from 1.0 and earlier (format 1) still open: their values read back as text, new writes keep format 1 and are checked against its limits (255-byte keys and values, 64 KiB rows). `await db.vacuum()` (or `dbweave zpack vacuum`) upgrades a file to format 2; `await db.format()` tells which one is open.
 
 ## sqlite
 

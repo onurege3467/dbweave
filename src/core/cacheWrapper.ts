@@ -4,6 +4,41 @@ import type { RedisClientType } from 'redis';
 import { telemetry } from './telemetry';
 import type { SelectOptions } from './query';
 
+type KeyCtx = 'where' | 'ops' | 'lit';
+/** Plain records only; class instances (URL, boxed primitives, ...) serialize through JSON.stringify. */
+const isMap = (v: any) => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+};
+
+/**
+ * Cache key of a `where` (`ctx` 'where') or of literal data (`ctx` 'lit', e.g. options).
+ * Field names in a where and operator names in an operator map are sorted: their order never
+ * changes the result. Literal values, operator operands included, keep their key order (MongoDB
+ * compares embedded documents in order, and orderBy priority is key order). `$and` / `$or` / `$nor`
+ * members are where-objects again. Undefined members are left out.
+ */
+export function stableKey(v: any, ctx: KeyCtx | boolean = 'where'): string {
+  const c: KeyCtx = ctx === true ? 'where' : ctx === false ? 'lit' : ctx;
+  if (v instanceof Date) return JSON.stringify(v.toISOString());
+  if (Array.isArray(v)) return '[' + v.map(x => (x === undefined ? 'null' : stableKey(x, c === 'where' ? 'where' : 'lit'))).join(',') + ']';
+  if (isMap(v)) {
+    let keys = Object.keys(v).filter(k => v[k] !== undefined);
+    if (c !== 'lit') keys = keys.sort();
+    return '{' + keys.map(k => {
+      let inner: KeyCtx = 'lit';
+      if (c === 'where') {
+        // a field's value is an operator map when every key is an operator, else a literal
+        inner = k === '$and' || k === '$or' || k === '$nor' ? 'where'
+          : isMap(v[k]) && Object.keys(v[k]).length > 0 && Object.keys(v[k]).every(x => x.startsWith('$')) ? 'ops' : 'lit';
+      }
+      return JSON.stringify(k) + ':' + stableKey(v[k], inner);
+    }).join(',') + '}';
+  }
+  return typeof v === 'bigint' ? `"${v}n"` : JSON.stringify(v) ?? 'null';
+}
+
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
   private cacheType: 'memory' | 'redis';
@@ -85,14 +120,32 @@ export class CacheWrapper extends IDatabase {
     return this.tableCaches[table];
   }
 
-  /** `table:kind:where`: every read kind of a table shares the `table:` namespace that clears match. */
-  private _generateKey(table: string, kind: 'all' | 'one', where: Record<string, any> | null): string {
-    const sortedWhere = where ? Object.keys(where).sort().reduce((acc: any, key) => {
-      acc[key] = where[key];
-      return acc;
-    }, {}) : {};
-    const key = `${table}:${kind}:${JSON.stringify(sortedWhere)}`;
-    return this.cacheType === 'redis' ? `${this.keyPrefix}${key}` : key;
+  /**
+   * `table:version:kind:where[:options]`. See stableKey for which keys are sorted; options keep
+   * their order (orderBy priority). Table names are encoded (no raw ':').
+   */
+  private async _key(table: string, kind: 'all' | 'one', where: Record<string, any> | null, options?: SelectOptions): Promise<string> {
+    const t = encodeURIComponent(table);
+    const ver = this._usesRedis() ? await this._version(t) : '0';
+    const key = `${t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options, 'lit') : ''}`;
+    return this._usesRedis() ? `${this.keyPrefix}${key}` : key;
+  }
+
+  private static _fresh(): string { return `${Date.now().toString(36)}.${process.pid}.${Math.random().toString(36).slice(2)}`; }
+
+  private _usesRedis(): boolean { return this.cacheType === 'redis' && this.redisAvailable && !!this.redisClient; }
+
+  /** The table's namespace version in Redis; clearing bumps it, so no key scan is needed. */
+  private async _version(t: string): Promise<string> {
+    const k = `${this.keyPrefix}v:${t}`;
+    try {
+      const v = await this.redisClient!.get(k);
+      if (v !== null) return v;
+      // missing (first use, or evicted under memory pressure): a new unique namespace, so entries
+      // cached under an earlier version are never read again
+      await this.redisClient!.set(k, CacheWrapper._fresh(), { NX: true });
+      return (await this.redisClient!.get(k)) ?? '0';
+    } catch { this.redisAvailable = false; return 'mem'; }
   }
 
   private async _getCacheValue(cache: any, key: string, table: string): Promise<any> {
@@ -118,6 +171,7 @@ export class CacheWrapper extends IDatabase {
   }
 
   private async _setCacheValue(cache: any, key: string, value: any, table: string): Promise<void> {
+    if (!(cache instanceof LRUCache) && !this._usesRedis()) return; // Redis went away mid-read: skip
     if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
       try {
         await cache.setEx(key, Math.floor(this.ttl), JSON.stringify(value));
@@ -132,13 +186,11 @@ export class CacheWrapper extends IDatabase {
 
   private async _clearCache(table: string): Promise<void> {
     this.epoch++;
-    if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
-      try {
-        const keys = await this.redisClient.keys(`${this.keyPrefix}${table}:*`);
-        if (keys.length) await this.redisClient.del(keys);
-      } catch {
-        this.redisAvailable = false;
-      }
+    if (this._usesRedis()) {
+      // O(1): a new unique namespace; old entries become unreachable and expire with their TTL (no KEYS
+      // scan). Unique rather than incremented, so an evicted and recreated key never reuses one.
+      try { await this.redisClient!.set(`${this.keyPrefix}v:${encodeURIComponent(table)}`, CacheWrapper._fresh()); }
+      catch { this.redisAvailable = false; }
     }
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
@@ -166,7 +218,7 @@ export class CacheWrapper extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, 'all', where) + (options ? ':' + JSON.stringify(options) : '');
+    const key = await this._key(table, 'all', where, options);
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
@@ -180,7 +232,7 @@ export class CacheWrapper extends IDatabase {
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const cache = this._getCache(table);
-    const key = this._generateKey(table, 'one', where) + (options ? ':' + JSON.stringify(options) : '');
+    const key = await this._key(table, 'one', where, options);
     let data = await this._getCacheValue(cache, key, table);
     if (data !== null && data !== undefined) return data;
 
@@ -197,53 +249,79 @@ export class CacheWrapper extends IDatabase {
 
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
-    const start = Date.now();
-    const result = await this.db.insert(table, data);
-    (this.db as any).recordMetric?.('insert', table, Date.now() - start);
-    await this._clearCache(table);
-    return result;
+    try {
+      const start = Date.now();
+      const result = await this.db.insert(table, data);
+      (this.db as any).recordMetric?.('insert', table, Date.now() - start);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
-    const start = Date.now();
-    const result = await this.db.update(table, data, where);
-    (this.db as any).recordMetric?.('update', table, Date.now() - start);
-    // Clear even on 0: another client may have deleted the rows this cache still holds
-    await this._clearCache(table);
-    return result;
+    try {
+      const start = Date.now();
+      const result = await this.db.update(table, data, where);
+      (this.db as any).recordMetric?.('update', table, Date.now() - start);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    const result = await this.db.set(table, data, where);
-    await this._clearCache(table);
-    return result;
+    try {
+      const result = await this.db.set(table, data, where);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
-    const start = Date.now();
-    const result = await this.db.delete(table, where);
-    (this.db as any).recordMetric?.('delete', table, Date.now() - start);
-    // Clear even on 0: another client may have deleted the rows this cache still holds
-    await this._clearCache(table);
-    return result;
+    try {
+      const start = Date.now();
+      const result = await this.db.delete(table, where);
+      (this.db as any).recordMetric?.('delete', table, Date.now() - start);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
-    const result = await this.db.bulkInsert(table, dataArray);
-    await this._clearCache(table);
-    return result;
+    try {
+      const result = await this.db.bulkInsert(table, dataArray);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async increment(table: string, increments: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
-    const result = await this.db.increment(table, increments, where);
-    await this._clearCache(table);
-    return result;
+    try {
+      const result = await this.db.increment(table, increments, where);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async decrement(table: string, decrements: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
-    const result = await this.db.decrement(table, decrements, where);
-    await this._clearCache(table);
-    return result;
+    try {
+      const result = await this.db.decrement(table, decrements, where);
+      return result;
+    } finally {
+      // also when the call rejects: a throwing after* hook runs after the write is saved
+      await this._clearCache(table);
+    }
   }
 
   async close(): Promise<void> {

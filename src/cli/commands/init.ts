@@ -1,9 +1,9 @@
 import { Command } from 'commander';
-import chalk from 'chalk';
+import { color as chalk } from '../utils/term';
 import fs from 'fs';
 import path from 'path';
 import { version } from '../version';
-import inquirer from 'inquirer';
+import { prompt } from '../utils/term';
 import { getInitAnswers, getFilePathPrompts, confirmAction } from '../utils/prompts';
 
 export const initCommand = new Command().name('init');
@@ -16,7 +16,7 @@ initCommand
     try {
       const answers = await getInitAnswers();
       const extraPrompts = await getFilePathPrompts(answers.adapter, answers.enableCache, answers.cacheType);
-      const extraAnswers = await inquirer.prompt(extraPrompts);
+      const extraAnswers = await prompt(extraPrompts);
       const finalAnswers = { ...answers, ...extraAnswers };
 
       const configObject = buildConfig(finalAnswers);

@@ -50,7 +50,7 @@ await db.close();
 ```ts
 { adapter: 'json',     config: { path, saveInterval?: 500, pretty?: false } }
 { adapter: 'toon',     config: { path, saveInterval?: 500 } }
-{ adapter: 'zpack',    config: { path, autoFlush?: false, indexFields?: { table: ['field'] } } }
+{ adapter: 'zpack',    config: { path, autoFlush?: false, compression?: false, indexFields?: { table: ['field'] } } }
 { adapter: 'sqlite',   config: { path, wal?: true } }
 { adapter: 'mysql',    config: { host?, port?, username, password, database, poolSize?: 15 } }
 { adapter: 'postgres', config: { host?, port?, username, password, database, poolSize?: 10 } }

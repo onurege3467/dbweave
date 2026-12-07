@@ -1,7 +1,7 @@
-import inquirer from 'inquirer';
+import { prompt } from './term';
 
 export async function confirmAction(message: string): Promise<boolean> {
-  const { confirm } = await inquirer.prompt([
+  const { confirm } = await prompt([
     {
       type: 'confirm',
       name: 'confirm',
@@ -13,7 +13,7 @@ export async function confirmAction(message: string): Promise<boolean> {
 }
 
 export async function getInitAnswers() {
-  return inquirer.prompt([
+  return prompt([
     {
       type: 'list',
       name: 'adapter',

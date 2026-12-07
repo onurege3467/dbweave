@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import chalk from 'chalk';
+import { color as chalk } from './utils/term';
 import { version } from './version';
 
 import { initCommand } from './commands/init';

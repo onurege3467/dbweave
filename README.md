@@ -151,7 +151,7 @@ Redis does not support transactions, because it cannot roll back. How each adapt
 ```ts
 { adapter: 'json',     config: { path: './data.json', saveInterval?: 500, pretty?: false } }
 { adapter: 'toon',     config: { path: './data.toon', saveInterval?: 500 } }
-{ adapter: 'zpack',    config: { path: './data.zpack', autoFlush?: false, indexFields?: { users: ['email'] } } }
+{ adapter: 'zpack',    config: { path: './data.zpack', autoFlush?: false, compression?: false, indexFields?: { users: ['email'] } } }
 { adapter: 'sqlite',   config: { path: './app.db', wal?: true } }
 { adapter: 'mysql',    config: { host, port, username, password, database, poolSize? } }
 { adapter: 'postgres', config: { host, port, username, password, database, poolSize? } }

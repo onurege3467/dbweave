@@ -100,7 +100,13 @@ function looseEq(a: any, b: any): boolean {
   if (b === null || a == null) return a == null && b == null; // null only ever equals null (as in SQL), never the text 'null'
   if (b instanceof Date) b = b.toISOString();
   if (a instanceof Date) a = a.toISOString();
-  return String(a) === String(b);
+  return text(a) === text(b);
+}
+
+/** Text of a value for loose comparison; never throws (an object's own toString may not be callable). */
+function text(v: any): string {
+  if (v !== null && typeof v === 'object') { try { return String(v); } catch { return JSON.stringify(v); } }
+  return String(v);
 }
 
 /** Decimal number syntax accepted in text values (same pattern as the SQL dialects use). */

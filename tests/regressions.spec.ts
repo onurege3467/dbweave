@@ -434,7 +434,7 @@ describe('Review round 8', () => {
     const db = createDatabase({ adapter: 'json', config: { path: path.join(tmp, 'bigint.json'), saveInterval: 1 } } as any);
     const err = jest.spyOn(console, 'error').mockImplementation(() => {});
     await db.insert('t', { n: 1n });
-    await expect(db.close()).resolves.toBeUndefined(); // the save fails inside its handler
+    await expect(db.close()).rejects.toThrow(/could not save/); // reported to the caller, not only logged
     expect(err).toHaveBeenCalled();
     err.mockRestore();
   });
