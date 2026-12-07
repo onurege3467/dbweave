@@ -695,7 +695,7 @@ describe('JSON close keeps the exit retry when the save fails', () => {
     const before = process.listenerCount('exit');
     const spy = jest.spyOn(db, '_saveNow').mockImplementation(async () => { /* save failed: stays dirty */ });
     db.isDirty = true;
-    await db.close();
+    await expect(db.close()).rejects.toThrow(/could not save/);
     expect(process.listenerCount('exit')).toBe(before);
     spy.mockRestore();
     await db.close();
@@ -734,10 +734,37 @@ describe('review round 2', () => {
     const f = tmp('zpack');
     const junk = Buffer.from('this is not a zpack database, just some text '.repeat(5));
     fs.writeFileSync(f, junk);
-    const db: any = open('zpack', f);
+    let db: any = open('zpack', f);
     await expect(db.vacuum()).rejects.toThrow(/not a valid ZPack/);
-    await db.close().catch(() => {});
-    expect(fs.readFileSync(f).subarray(0, junk.length).equals(junk)).toBe(true);
+    await expect(db.insert('u', { a: 1 })).rejects.toThrow(/read-only/);
+    await db.close();
+    expect(fs.readFileSync(f).equals(junk)).toBe(true); // close appended nothing
+    db = open('zpack', f); // reopening must not make it acceptable
+    await expect(db.vacuum()).rejects.toThrow(/not a valid ZPack/);
+    await db.close();
+    expect(fs.readFileSync(f).equals(junk)).toBe(true);
+  });
+
+  test('ZPack: legacy upgrade keeps raw (non-row) documents', async () => {
+    const f = tmp('zpack');
+    const rec = (id: number, fields: Record<string, string>) => {
+      const body = Buffer.concat(Object.entries(fields).flatMap(([k, v]) => [Buffer.from([k.length]), Buffer.from(k), Buffer.from([v.length]), Buffer.from(v)]));
+      const h = Buffer.alloc(6); h.writeUInt16LE(4 + body.length, 0); h.writeUInt32LE(id, 2);
+      return Buffer.concat([h, body]);
+    };
+    fs.writeFileSync(f, Buffer.concat([rec(1, { t: 'u', _id: '1', v: 'row' }), rec(2, { note: 'raw document' })]));
+    const db: any = open('zpack', f);
+    await db.vacuum();
+    await db.close();
+    const z = new ZPackDatabase(f); await z.open();
+    expect(await z.get(2)).toEqual({ note: 'raw document' });
+    expect(await z.get(1)).toEqual({ t: 'u', i: 1, d: { v: 'row' } });
+    await z.close();
+  });
+
+  test('stableKey: class instances do not collide', () => {
+    expect(stableKey({ a: new URL('https://a.test/') })).not.toBe(stableKey({ a: new URL('https://b.test/') }));
+    expect(stableKey({ a: new Number(1) })).not.toBe(stableKey({ a: new Number(2) }));
   });
 
   test('ZPack: a legacy file with an older footer in the middle still scans', async () => {

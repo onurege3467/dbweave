@@ -94,7 +94,7 @@ export class ZPackDatabase {
   /** Writes a fresh index footer and closes the file. Errors are thrown, never swallowed. */
   async close(): Promise<void> {
     if (this._closed || !this.fd) return;
-    try { await this._enqueue(async () => { if (!this._footerCurrent) await this._writeFooter(); }); }
+    try { await this._enqueue(async () => { if (!this._footerCurrent && this._clean) await this._writeFooter(); }); }
     finally {
       await this.fd?.close();
       this.fd = null;
@@ -147,7 +147,7 @@ export class ZPackDatabase {
   async insert(document: Record<string, any>, docId?: number): Promise<number> {
     this._ensureOpen();
     return this._enqueue(async () => {
-      this._ensureOpen();
+      this._ensureWritable();
       const id = this._checkId(docId ?? this._nextId);
       const offset = await this._append(this._encode(document, id));
       this._take(id);
@@ -162,7 +162,7 @@ export class ZPackDatabase {
     this._ensureOpen();
     if (!Array.isArray(documents) || documents.length === 0) return [];
     return this._enqueue(async () => {
-      this._ensureOpen();
+      this._ensureWritable();
       const payloads: Buffer[] = [], ids: number[] = [];
       documents.forEach((doc, i) => { const id = this._checkId(this._nextId + i); ids.push(id); payloads.push(this._encode(doc, id)); });
       let cur = await this._append(Buffer.concat(payloads));
@@ -175,7 +175,7 @@ export class ZPackDatabase {
   async delete(docId: number): Promise<void> {
     this._ensureOpen();
     await this._enqueue(async () => {
-      this._ensureOpen();
+      this._ensureWritable();
       await this._append(this._format === 2 ? this._recordV2(docId, null) : this._tombV1(docId));
       this.index.delete(docId);
       this.deleted.add(docId);
@@ -270,6 +270,12 @@ export class ZPackDatabase {
 
   // ---------- internals ----------
 
+  /** Writes are refused on a file whose legacy scan did not reach its end: nothing is appended to it. */
+  private _ensureWritable(): void {
+    this._ensureOpen();
+    if (!this._clean) throw new Error(`ZPack: ${this.filePath} is not a valid ZPack file (records overrun its end); it is read-only`);
+  }
+
   private _ensureOpen(): void {
     if (this._closed) throw new Error('ZPackDatabase: the file is closed.');
     if (!this.fd) throw new Error("ZPackDatabase: call 'open()' first.");
@@ -296,8 +302,7 @@ export class ZPackDatabase {
    */
   private async _flushAfterWrite(): Promise<void> {
     if (!this._autoFlush) return;
-    try { await this._writeFooter(); }
-    catch (e) { if (this._format === 1) throw e; /* v2: retried by the next write and by close(); a scan recovers */ }
+    try { await this._writeFooter(); } catch { /* retried by the next write and by close(); a scan recovers */ }
   }
 
   /** Writes all of buf at pos (a short write is continued, never recorded as complete). */
@@ -525,8 +530,13 @@ export class ZPackDatabase {
         const tag = Buffer.alloc(9);
         await this.fd!.read(tag, 0, 9, Number(offset));
         if (tag.toString('latin1', 0, 4) === 'ZPCK' && tag.readUInt8(4) === 1) {
-          const len = 9n + BigInt(tag.readUInt32LE(5)) * 12n + 4n;
-          if (offset + len <= this.fileSize) { offset += len; continue; }
+          const body = 9n + BigInt(tag.readUInt32LE(5)) * 12n;
+          if (offset + body + 4n <= this.fileSize) {
+            // a real footer ends with its own size; anything else is parsed as an ordinary record
+            const t = Buffer.alloc(4);
+            await this.fd!.read(t, 0, 4, Number(offset + body));
+            if (BigInt(t.readUInt32LE(0)) === body) { offset += body + 4n; continue; }
+          }
         }
       }
       if (offset + 6n > this.fileSize) break;
@@ -882,6 +892,15 @@ export class ZPackAdapter extends IDatabase {
       if (this.db.format === 2) return this.db.vacuum();
       // legacy: copy only each row's current document (1.0 left old versions live), in the v2 shape
       const docs = new Map<number, Record<string, any>>();
+      const rowDocs = new Set<number>();
+      for (const ids of this.keyIndex.values()) for (const docId of ids.values()) rowDocs.add(docId);
+      // documents that are not table rows (raw ZPackDatabase use) are kept as they are
+      const parse = ZPackAdapter._parse;
+      for (const docId of this.db.keys()) {
+        if (rowDocs.has(docId)) continue;
+        const doc = await this.db.get(docId);
+        if (doc && !parse(doc)) docs.set(docId, doc); // older versions of rows are dropped
+      }
       for (const [table, ids] of this.keyIndex) {
         for (const [id, docId] of ids) {
           const row = await this._rowAt(table, id);

@@ -5,7 +5,12 @@ import { telemetry } from './telemetry';
 import type { SelectOptions } from './query';
 
 type KeyCtx = 'where' | 'ops' | 'lit';
-const isMap = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date);
+/** Plain records only; class instances (URL, boxed primitives, ...) serialize through JSON.stringify. */
+const isMap = (v: any) => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+};
 
 /**
  * Cache key of a `where` (`ctx` 'where') or of literal data (`ctx` 'lit', e.g. options).

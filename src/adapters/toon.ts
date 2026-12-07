@@ -301,8 +301,9 @@ export class ToonDatabase extends IDatabase {
 
   async close(): Promise<void> {
     await this._saveNow();
-    // a failed save stays dirty: keep the exit-time retry until it succeeds
-    if (!this.isDirty) process.off('exit', this._onExit);
+    // a failed save stays dirty: keep the exit-time retry, and tell the caller the data is not on disk
+    if (this.isDirty) throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
+    process.off('exit', this._onExit);
   }
 }
 

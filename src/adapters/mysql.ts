@@ -225,15 +225,26 @@ export class MySQLDatabase extends IDatabase {
       const placeholders = dataArray.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
       const values = dataArray.flatMap(obj => keys.map(k => this._serializeValue(ownValue(obj, k))));
       const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
-      return { n: result.affectedRows, first: Number(result.insertId) };
+      return { n: result.affectedRows, first: Number(result.insertId), step: await this._autoIncStep() };
     });
     // Rows with their own _id keep it. MySQL generates one for a missing, null or 0 _id (unless
     // NO_AUTO_VALUE_ON_ZERO); InnoDB hands a multi-row INSERT's generated ids out in row order from
     // insertId (consecutive with innodb_autoinc_lock_mode 0/1, and with 2 for a single statement
     // like this one when no other session inserts into the table at the same time).
     let k = 0;
-    await this.finishBulk(table, dataArray.map(d => (d._id != null && d._id !== 0 ? { ...d } : { ...d, _id: affected.first + k++ })));
+    // with auto_increment_increment > 1 the generated ids are spaced by that step
+    await this.finishBulk(table, dataArray.map(d => (d._id != null && d._id !== 0 ? { ...d } : { ...d, _id: affected.first + affected.step * k++ })));
     return affected.n;
+  }
+
+  private _step: number | null = null;
+  /** The server's auto_increment_increment (read once). */
+  private async _autoIncStep(): Promise<number> {
+    if (this._step === null) {
+      const rows: any[] = await this.query('SELECT @@auto_increment_increment AS s');
+      this._step = Number(rows[0]?.s) || 1;
+    }
+    return this._step;
   }
 
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {
