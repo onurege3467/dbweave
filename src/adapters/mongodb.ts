@@ -14,9 +14,18 @@ export class MongoDBDatabase extends IDatabase {
     super();
     const uri = config.url || (config.uri ?? `mongodb://${config.host || 'localhost'}:${config.port || 27017}`);
 
+    const own = typeof config.ssl === 'object' ? Object.keys(config.ssl).filter(k => k === 'tlsAllowInvalidCertificates' || k === 'tlsAllowInvalidHostnames') : [];
+    if (own.length && /[?&]tlsInsecure=/i.test(uri)) {
+      throw new Error(`MongoDB: the URL's tlsInsecure cannot be combined with ssl.${own.join(' / ssl.')}; drop tlsInsecure from the URL or set ssl.tlsInsecure instead`);
+    }
     this.client = new MongoClient(uri, {
       serverSelectionTimeoutMS: 5000, // Fail fast if no server
-      connectTimeoutMS: 5000
+      connectTimeoutMS: 5000,
+      // credentials of a host/port config (a URL carries its own)
+      ...(!(config.url || config.uri) && config.username && { auth: { username: config.username, password: config.password } }),
+      // ssl means checked TLS: URL options that turn the checks off are overridden unless the ssl object asks for
+      // them. The driver refuses tlsInsecure next to the granular flags, so the override uses the URL's own form.
+      ...(config.ssl && { tls: true, ...(!(typeof config.ssl === 'object' && 'tlsInsecure' in config.ssl) && (/[?&]tlsInsecure=/i.test(uri) ? { tlsInsecure: false } : { tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false })), ...(typeof config.ssl === 'object' && config.ssl) }),
     });
 
     // Every operation awaits this; a failed connect rejects them all instead of queueing forever.

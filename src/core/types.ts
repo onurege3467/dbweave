@@ -11,6 +11,12 @@ export interface NetworkConfig extends BaseConfig {
   url?: string;
   uri?: string;
   poolSize?: number;
+  /**
+   * TLS. `true` turns it on with the driver's defaults (certificates verified); an object is passed to
+   * the driver as its TLS options, e.g. `{ rejectUnauthorized: false }` or `{ ca: '...' }`. Hosted
+   * servers (Neon, PlanetScale, Atlas, Upstash, ...) usually require it.
+   */
+  ssl?: boolean | Record<string, any>;
 }
 
 export interface FileConfig extends BaseConfig {
@@ -53,9 +59,19 @@ export interface CacheConfig {
   type: 'memory' | 'redis';
   ttl?: number;
   max?: number;
+  /** Redis cache connection; `url` / `uri` win over host/port. */
   host?: string;
   port?: number;
+  url?: string;
+  uri?: string;
+  username?: string;
   password?: string;
+  /** Redis logical database number. */
+  db?: number;
+  keyPrefix?: string;
+  connectTimeout?: number;
+  /** TLS: `true`, or the driver's TLS options. */
+  ssl?: boolean | Record<string, any>;
 }
 
 export type DatabaseOptions =

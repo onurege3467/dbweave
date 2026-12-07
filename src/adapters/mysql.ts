@@ -21,22 +21,15 @@ export class MySQLDatabase extends IDatabase {
 
     this._connectionPromise = new Promise(async (resolve, reject) => {
       try {
-        const connection = await mysql.createConnection({
-          host: config.host || 'localhost',
-          port: config.port || 3306,
-          user: config.username,
-          password: config.password,
-        });
-
-        await connection.query(`CREATE DATABASE IF NOT EXISTS ${qi(config.database)}`);
-        await connection.end();
+        // with a URL the database is the one it names, which must exist
+        if (!(config.url || config.uri)) {
+          const connection = await mysql.createConnection(this._conn(false));
+          await connection.query(`CREATE DATABASE IF NOT EXISTS ${qi(config.database)}`);
+          await connection.end();
+        }
 
         this.pool = mysql.createPool({
-          host: config.host || 'localhost',
-          port: config.port || 3306,
-          user: config.username,
-          password: config.password,
-          database: config.database,
+          ...this._conn(),
           waitForConnections: true,
           connectionLimit: config.poolSize || 15, // Balanced limit
           queueLimit: 0,
@@ -106,11 +99,19 @@ export class MySQLDatabase extends IDatabase {
    * pooled connection and the transaction's writes stay atomic. If the transaction already holds the
    * table's lock, the change could never get it: it gives up after a few seconds instead of hanging.
    */
+  /** Connection options: the URL if given, else host/port/credentials; `withDb` false leaves the database out. */
+  private _conn(withDb = true): Record<string, any> {
+    const c = this.config, url = c.url || c.uri;
+    // mysql2 turns TLS on with an options object; it checks the hostname only with verifyIdentity
+    const ssl = c.ssl === true ? { verifyIdentity: true } : c.ssl || undefined;
+    if (url) return { uri: url, ...(ssl && { ssl }) };
+    return { host: c.host || 'localhost', port: c.port || 3306, user: c.username, password: c.password, ...(withDb && { database: c.database }), ...(ssl && { ssl }) };
+  }
+
   private async _ddl(sql: string, table: string): Promise<void> {
     if (this._txHooks === null) { await this.query(sql); return; }
     // A dedicated connection, outside the pool: transactions holding every pool slot cannot starve it
-    const c = this.config;
-    const conn = await mysql.createConnection({ host: c.host || 'localhost', port: c.port || 3306, user: c.username, password: c.password, database: c.database, connectTimeout: 5000 });
+    const conn = await mysql.createConnection({ ...this._conn(), connectTimeout: 5000 });
     try {
       await conn.query('SET SESSION lock_wait_timeout = 5');
       await conn.query(sql);

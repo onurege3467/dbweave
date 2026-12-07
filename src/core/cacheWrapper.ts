@@ -79,29 +79,31 @@ export class CacheWrapper extends IDatabase {
 
   private async _initRedisCache(options: any): Promise<void> {
     const redisConfig = {
+      url: options.url || options.uri,
       socket: {
-        host: options.host || '127.0.0.1',
-        port: options.port || 6379,
+        // a URL names the whole endpoint: host/port are not mixed into it (a URL without a port means 6379)
+        ...(!(options.url || options.uri) && { host: options.host || '127.0.0.1', port: options.port || 6379 }),
         connectTimeout: options.connectTimeout || 5000,
+        ...(options.ssl && { tls: true, ...(typeof options.ssl === 'object' && options.ssl) }),
       },
-      password: options.password,
+      // a URL carries its own credentials: never send another endpoint's to it
+      ...(!(options.url || options.uri) && { username: options.username, password: options.password }),
       database: options.db || 0,
     };
 
-    const { createClient } = require('redis');
-    this.redisClient = createClient(redisConfig) as RedisClientType;
     this.ttl = (options.ttl || 300000) / 1000;
     this.keyPrefix = options.keyPrefix || 'db_cache:';
 
-    this.redisClient.on('error', () => {
-      this.redisAvailable = false;
-    });
-
-    this.redisClient.on('ready', () => {
-      this.redisAvailable = true;
-    });
-
     try {
+      // inside the try: a malformed URL throws here, and the cache falls back to memory
+      const { createClient } = require('redis');
+      this.redisClient = createClient(redisConfig) as RedisClientType;
+      this.redisClient.on('error', () => {
+        this.redisAvailable = false;
+      });
+      this.redisClient.on('ready', () => {
+        this.redisAvailable = true;
+      });
       await this.redisClient.connect();
       this.redisAvailable = true;
     } catch (error) {

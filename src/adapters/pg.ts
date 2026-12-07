@@ -4,6 +4,22 @@ import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
 import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
+/** The URL without its TLS parameters: pg lets those override an explicit `ssl` option. */
+const withoutTls = (url: string): string => {
+  const q = url.indexOf('?');
+  if (q < 0) return url;
+  const params = new URLSearchParams(url.slice(q + 1));
+  for (const k of ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'sslcompat', 'sslnegotiation']) params.delete(k);
+  const rest = params.toString();
+  return url.slice(0, q) + (rest ? '?' + rest : '');
+};
+
+/** The URL's `sslnegotiation` (e.g. `direct`), kept as a client option when its TLS parameters are dropped. */
+const negotiation = (url: string): { sslnegotiation?: 'postgres' | 'direct' } => {
+  const q = url.indexOf('?'), v = q < 0 ? null : new URLSearchParams(url.slice(q + 1)).get('sslnegotiation');
+  return v === 'direct' || v === 'postgres' ? { sslnegotiation: v } : {};
+};
+
 /** Quotes a Postgres identifier. */
 const qi = (id: string | undefined) => '"' + String(id).replace(/"/g, '""') + '"';
 
@@ -19,10 +35,17 @@ export class PostgreSQLDatabase extends IDatabase {
     this.config = config;
     this._connectionPromise = new Promise(async (resolve, reject) => {
       try {
-        const tempPool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: 'postgres' });
-        try { await tempPool.query(`CREATE DATABASE ${qi(config.database)}`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
-        await tempPool.end();
-        this.pool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: config.database, max: config.poolSize || 10 });
+        const url = config.url || config.uri;
+        const conn = (database?: string) => url
+          ? (config.ssl !== undefined ? { connectionString: withoutTls(url), ssl: config.ssl, ...negotiation(url) } : { connectionString: url })
+          : { host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database, ssl: config.ssl };
+        // with a URL the database is the one it names, which must exist
+        if (!url) {
+          const tempPool = new Pool(conn('postgres'));
+          try { await tempPool.query(`CREATE DATABASE ${qi(config.database)}`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
+          await tempPool.end();
+        }
+        this.pool = new Pool({ ...conn(config.database), max: config.poolSize || 10 });
         this._connected = true;
         resolve(this.pool);
       } catch (error) {
