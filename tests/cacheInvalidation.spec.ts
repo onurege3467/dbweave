@@ -154,6 +154,13 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
     expect(await db.select('users', { name: 'z' })).toHaveLength(1);
   });
 
+  test('a before hook that rewrites the where clears the table (the rows read first are not the ones written)', async () => {
+    expect(await db.select('users', { name: 'b' })).toHaveLength(1); // userID 2
+    db.on('beforeUpdate', async (_t: string, p: any) => { if (p.where.userID === 1) p.where.userID = 2; });
+    await db.update('users', { name: 'moved' }, { userID: 1 }); // the hook makes it write userID 2
+    expect(await db.select('users', { name: 'b' })).toEqual([]);
+  });
+
   test('an unmatched write with operators clears the table (rows changed behind the cache)', async () => {
     await db.selectOne('users', { userID: 1 });
     await (db as any).db.delete('users', { userID: 1 });
