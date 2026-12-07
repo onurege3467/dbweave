@@ -172,6 +172,11 @@ describe('connection options', () => {
       const c = new MongoClient(uri, o); // throws on conflicting TLS options
       if (ssl === true) expect(c.options).toMatchObject({ tls: true, rejectUnauthorized: true }); // the URL's opt-out is overridden
     }
+    // a URL that opts out with tlsInsecure is overridden the same way instead of throwing
+    calls.mongo = [];
+    new MongoDBDatabase({ url: 'mongodb://h/?tlsInsecure=true', ssl: true });
+    const { uri, ...o } = calls.mongo[0];
+    expect(new MongoClient(uri, o).options).toMatchObject({ tls: true, rejectUnauthorized: true, tlsInsecure: false });
   });
 
   test('redis adapter and cache: a URL is not mixed with host/port', async () => {
