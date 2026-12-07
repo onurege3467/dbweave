@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="840" viewBox="0 0 1600 840"><defs><filter id="grey"><feColorMatrix type="saturate" values="0"/></filter></defs><rect width="1600" height="840" fill="#f7f7f4"/><text x="60" y="78" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="40" font-weight="700" fill="#161616">Logo concepts</text><text x="60" y="116" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="20" fill="#6b6b6b">Concepts for review — pick a direction (or tell me what you like in each).</text><rect x="60" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#161616" stroke-width="2"/><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="90" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<circle cx="83" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<circle cx="173" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<rect x="115.0" y="36" width="26" height="186.0" fill="#000"/>
+</svg>
+</g><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="90" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<circle cx="83" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<circle cx="173" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<rect x="115.0" y="36" width="26" height="186.0" fill="#000"/>
+</svg>
+</g><text x="122" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="180" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<circle cx="83" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<circle cx="173" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<rect x="115.0" y="36" width="26" height="186.0" fill="#000"/>
+</svg>
+</g><text x="196" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="238" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<circle cx="83" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<circle cx="173" cy="164" r="45" fill="none" stroke="#000" stroke-width="26"/>
+<rect x="115.0" y="36" width="26" height="186.0" fill="#000"/>
+</svg>
+</g><text x="246" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="90.0" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">A · Tek gövde (db)</text><text x="90.0" y="664" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#161616" letter-spacing="1.5">RECOMMENDED</text><text x="90.0" y="698" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">d ve b tek bir gövdeyi paylaşır: her</text><text x="90.0" y="724" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">veritabanı için tek API</text><rect x="562.667" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="592.667" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<rect x="36" y="53.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="113.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="173.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="53.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="113.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="173.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="53.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="52.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="44.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="83.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="53.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="113.0" y="104.0" width="30" height="9" fill="#fff"/>
+<rect x="113.0" y="143.0" width="30" height="9" fill="#fff"/>
+<rect x="112.0" y="113.0" width="32" height="30" fill="#000"/>
+<rect x="164.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="203.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="173.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="53.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="173.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="172.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="173.0" width="32" height="30" fill="#000"/>
+</svg>
+</g><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="592.667" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<rect x="36" y="53.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="113.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="173.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="53.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="113.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="173.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="53.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="52.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="44.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="83.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="53.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="113.0" y="104.0" width="30" height="9" fill="#fff"/>
+<rect x="113.0" y="143.0" width="30" height="9" fill="#fff"/>
+<rect x="112.0" y="113.0" width="32" height="30" fill="#000"/>
+<rect x="164.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="203.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="173.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="53.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="173.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="172.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="173.0" width="32" height="30" fill="#000"/>
+</svg>
+</g><text x="624.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="682.667" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<rect x="36" y="53.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="113.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="173.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="53.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="113.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="173.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="53.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="52.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="44.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="83.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="53.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="113.0" y="104.0" width="30" height="9" fill="#fff"/>
+<rect x="113.0" y="143.0" width="30" height="9" fill="#fff"/>
+<rect x="112.0" y="113.0" width="32" height="30" fill="#000"/>
+<rect x="164.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="203.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="173.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="53.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="173.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="172.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="173.0" width="32" height="30" fill="#000"/>
+</svg>
+</g><text x="698.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="740.667" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<rect x="36" y="53.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="113.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="173.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="53.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="113.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="173.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="53.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="52.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="44.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="83.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="53.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="113.0" y="104.0" width="30" height="9" fill="#fff"/>
+<rect x="113.0" y="143.0" width="30" height="9" fill="#fff"/>
+<rect x="112.0" y="113.0" width="32" height="30" fill="#000"/>
+<rect x="164.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="203.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="173.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="53.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="173.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="172.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="173.0" width="32" height="30" fill="#000"/>
+</svg>
+</g><text x="748.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="592.6666666666667" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">B · Örgü</text><text x="592.6666666666667" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">Üç yatay üç dikey şerit üst-alt örülür:</text><text x="592.6666666666667" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">adaptörler tek dokuda</text><rect x="1065.33" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1095.33" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+<line x1="44" y1="76" x2="212" y2="76" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="180" x2="212" y2="180" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#fff" stroke-width="48"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+<line x1="104" y1="128" x2="152" y2="128" stroke="#fff" stroke-width="28"/>
+<line x1="78" y1="128" x2="178" y2="128" stroke="#000" stroke-width="28"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+</svg>
+</g><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1095.33" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+<line x1="44" y1="76" x2="212" y2="76" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="180" x2="212" y2="180" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#fff" stroke-width="48"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+<line x1="104" y1="128" x2="152" y2="128" stroke="#fff" stroke-width="28"/>
+<line x1="78" y1="128" x2="178" y2="128" stroke="#000" stroke-width="28"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+</svg>
+</g><text x="1127.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1185.33" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+<line x1="44" y1="76" x2="212" y2="76" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="180" x2="212" y2="180" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#fff" stroke-width="48"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+<line x1="104" y1="128" x2="152" y2="128" stroke="#fff" stroke-width="28"/>
+<line x1="78" y1="128" x2="178" y2="128" stroke="#000" stroke-width="28"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+</svg>
+</g><text x="1201.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g filter="url(#grey)"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1243.33" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+<line x1="44" y1="76" x2="212" y2="76" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<line x1="44" y1="180" x2="212" y2="180" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#fff" stroke-width="48"/>
+<path d="M100 36 C100 60 156 52 156 76 S100 104 100 128 S156 156 156 180 S100 200 100 220" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+<line x1="104" y1="128" x2="152" y2="128" stroke="#fff" stroke-width="28"/>
+<line x1="78" y1="128" x2="178" y2="128" stroke="#000" stroke-width="28"/>
+<line x1="44" y1="128" x2="212" y2="128" stroke="#000" stroke-width="28" stroke-linecap="round"/>
+</svg>
+</g><text x="1251.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="1095.3333333333335" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">C · Tek iplik</text><text x="1095.3333333333335" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">Tek bir iplik üç depolama katmanının</text><text x="1095.3333333333335" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">içinden geçer</text></svg>
