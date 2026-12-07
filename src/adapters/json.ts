@@ -334,11 +334,18 @@ export class JsonDatabase extends IDatabase {
   private _saveFailed = false;
 
   async close(): Promise<void> {
-    await this._saveNow();
-    // a write accepted while that save ran made it dirty again: save until it settles
-    for (let i = 0; this.isDirty && !this._saveFailed && !this._loadError && !this.txActive && i < 100; i++) await this._saveNow();
-    // a failed save stays dirty: keep the exit-time retry, and tell the caller the data is not on disk
-    if (this.isDirty) throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
+    let saving = this._saveNow();
+    for (let i = 0; ; i++) {
+      await saving;
+      const latest = this._saving;
+      if (saving === latest && !this.isDirty) break;
+      // A debounce may have queued another snapshot and cleared the dirty flag.
+      // Wait for it before deciding whether a retry is needed.
+      if (i === 100 || (saving === latest && (this._saveFailed || this._loadError || this.txActive))) {
+        throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
+      }
+      saving = saving === latest ? this._saveNow() : latest;
+    }
     process.off('exit', this._onExit);
   }
 }

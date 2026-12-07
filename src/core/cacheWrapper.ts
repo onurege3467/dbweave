@@ -52,6 +52,14 @@ const MAX_ROWS = 500;
 const MAX_INDEX = 10000;
 /** Seconds a crashed writer's "write in progress" mark blocks cache fills. */
 const WRITE_MARK_TTL = 60;
+const REDIS_TIMEOUT = 1000;
+
+/** Scan values, excluding field and operator names. */
+const hasText = (value: any, matches: (text: string) => boolean): boolean =>
+  typeof value === 'string' ? matches(value)
+    : Array.isArray(value) ? value.some(item => hasText(item, matches))
+    : isMap(value) && Object.values(value).some(item => hasText(item, matches));
+const nonAscii = (text: string) => /[^\x00-\x7f]/.test(text);
 
 /**
  * Text as loosely as the common SQL collations compare it: case-, accent- and trailing-space-
@@ -75,7 +83,7 @@ const opaque = (w: any): boolean => w instanceof Date || (Array.isArray(w) ? w.s
 /** How a cached query is recorded: its where and the ids of the rows it returned, or '*' (always dropped). */
 function describe(where: Record<string, any> | null, value: any): string {
   try {
-    if (opaque(where)) return '*';
+    if (opaque(where) || hasText(where, nonAscii)) return '*';
     const ids = (Array.isArray(value) ? value : value ? [value] : []).map((r: any) => r?._id).filter((x: any) => x != null).map(String);
     return JSON.stringify({ w: where ?? {}, ids });
   } catch { return '*'; } // bigint and the like
@@ -90,7 +98,9 @@ function hits(d: string, rows: any[]): boolean {
   if (d === '*') return true;
   try {
     const { w, ids } = JSON.parse(d), m = matcher(w), f = matcher(fold(w));
-    return rows.some(r => (r?._id != null && ids.includes(String(r._id))) || m(r) || f(fold(r)));
+    return rows.some(r => (r?._id != null && ids.includes(String(r._id))) || m(r) || f(fold(r))
+      // An ASCII query can also match non-ASCII data (e.g. ss matches ß in some collations).
+      || (hasText(w, () => true) && hasText(Object.values(r ?? {}), nonAscii)));
   } catch { return true; }
 }
 
@@ -103,6 +113,36 @@ redis.call('setex', KEYS[1], ARGV[1], ARGV[2])
 redis.call('hset', KEYS[2], KEYS[1], ARGV[4])
 redis.call('expire', KEYS[2], ARGV[1])
 return redis.call('hlen', KEYS[2])`;
+
+// The per-write key prevents a late finisher from decrementing another writer's count
+// after its own mark expired. Refresh the count and the mark together.
+const BEGIN = `
+local active = tonumber(redis.call('get', KEYS[1]) or '0')
+active = math.max(0, active) + 1
+redis.call('set', KEYS[1], active, 'EX', ARGV[1])
+redis.call('set', KEYS[3], '1', 'EX', ARGV[1])
+return { active, redis.call('get', KEYS[2]) or '' }`;
+
+const RENEW = `
+if redis.call('exists', KEYS[2]) == 0 or tonumber(redis.call('get', KEYS[1]) or '0') <= 0 then
+  return 0
+end
+redis.call('expire', KEYS[2], ARGV[1])
+return redis.call('expire', KEYS[1], ARGV[1])`;
+
+const END = `
+if ARGV[1] == '1' and redis.call('del', KEYS[3]) == 1 and tonumber(redis.call('get', KEYS[1]) or '0') > 0 then
+  redis.call('decr', KEYS[1])
+end
+return redis.call('incr', KEYS[2])`;
+
+interface WriteMark {
+  epoch: number;
+  key: string;
+  stamp?: string;
+  overlapped: boolean;
+  renewal?: ReturnType<typeof setInterval>;
+}
 
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
@@ -154,6 +194,7 @@ export class CacheWrapper extends IDatabase {
       // a URL carries its own credentials: never send another endpoint's to it
       ...(!(options.url || options.uri) && { username: options.username, password: options.password }),
       database: options.db || 0,
+      disableOfflineQueue: true,
     };
 
     this.ttl = (options.ttl || 300000) / 1000;
@@ -211,15 +252,27 @@ export class CacheWrapper extends IDatabase {
 
   private _usesRedis(): boolean { return this.cacheType === 'redis' && this.redisAvailable && !!this.redisClient; }
 
+  /** Bound commands even if sent just before Redis stopped responding. */
+  private async _redisCall<T>(call: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([call(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Redis cache command timed out')), REDIS_TIMEOUT);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** The table's namespace version (a full clear replaces it; no key scan) and finished-write stamp. */
   private async _ns(table: string): Promise<{ ver: string; stamp: string }> {
     const n = this._names(table);
     try {
-      let [ver, stamp] = await this.redisClient!.mGet([n.ver, n.stamp]);
+      let [ver, stamp] = await this._redisCall(() => this.redisClient!.mGet([n.ver, n.stamp]));
       if (ver === null) {
         // missing (first use, or evicted): a new unique namespace, so earlier entries are never read again
-        await this.redisClient!.set(n.ver, CacheWrapper._fresh(), { NX: true });
-        ver = (await this.redisClient!.get(n.ver)) ?? '0';
+        await this._redisCall(() => this.redisClient!.set(n.ver, CacheWrapper._fresh(), { NX: true }));
+        ver = (await this._redisCall(() => this.redisClient!.get(n.ver))) ?? '0';
       }
       return { ver, stamp: stamp ?? '' };
     } catch { this.redisAvailable = false; return { ver: 'mem', stamp: String(this.epochs.get(table) ?? 0) }; }
@@ -275,7 +328,7 @@ export class CacheWrapper extends IDatabase {
     if (this.redisClient && this.cacheType === 'redis') {
       // attempted even after a failed command: other processes must stop reading this namespace.
       // Unique rather than incremented, so an evicted and recreated key never reuses one.
-      try { await this.redisClient.set(this._names(table).ver, CacheWrapper._fresh()); }
+      try { await this._redisCall(() => this.redisClient!.set(this._names(table).ver, CacheWrapper._fresh())); }
       catch { this.redisAvailable = false; }
     }
     if (this.tableCaches[table]) this.tableCaches[table].clear();
@@ -285,29 +338,68 @@ export class CacheWrapper extends IDatabase {
   private writing = new Map<string, number>();
 
   /** Marks a write as running: here, and for every process sharing the Redis cache. */
-  private async _begin(table: string): Promise<void> {
-    this.writing.set(table, (this.writing.get(table) ?? 0) + 1);
-    this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
+  private async _begin(table: string): Promise<WriteMark> {
+    const running = this.writing.get(table) ?? 0;
+    const epoch = (this.epochs.get(table) ?? 0) + 1;
+    this.writing.set(table, running + 1);
+    this.epochs.set(table, epoch);
+    const n = this._names(table);
+    const mark: WriteMark = { epoch, key: `${n.active}:${CacheWrapper._fresh()}`, overlapped: running > 0 };
     if (this._usesRedis()) {
-      const n = this._names(table);
-      try { await this.redisClient!.multi().incr(n.active).expire(n.active, WRITE_MARK_TTL).exec(); } catch { this.redisAvailable = false; }
+      try {
+        const [active, stamp] = await this._redisCall(() => this.redisClient!.eval(BEGIN, {
+          keys: [n.active, n.stamp, mark.key], arguments: [String(WRITE_MARK_TTL)],
+        })) as [number, string];
+        mark.stamp = stamp;
+        mark.overlapped ||= active > 1;
+        mark.renewal = setInterval(async () => {
+          try {
+            const renewed = await this._redisCall(() => this.redisClient!.eval(RENEW, {
+              keys: [n.active, mark.key], arguments: [String(WRITE_MARK_TTL)],
+            }));
+            if (!renewed) mark.overlapped = true;
+          } catch { mark.overlapped = true; }
+        }, WRITE_MARK_TTL * 1000 / 3);
+        mark.renewal.unref();
+      } catch { this.redisAvailable = false; }
     }
+    return mark;
+  }
+
+  /** A concurrent write may make the before image unsuitable for predicting the stored row. */
+  private async _overlapped(table: string, mark: WriteMark): Promise<boolean> {
+    if (mark.overlapped || this.epochs.get(table) !== mark.epoch) return true;
+    if (this.cacheType !== 'redis') return false;
+    if (mark.stamp === undefined || !this._usesRedis()) return true;
+    const n = this._names(table);
+    try {
+      const [active, stamp, token] = await this._redisCall(() => this.redisClient!.mGet([n.active, n.stamp, mark.key]));
+      return mark.overlapped || active !== '1' || (stamp ?? '') !== mark.stamp || token === null || this.epochs.get(table) !== mark.epoch;
+    } catch { return true; }
   }
 
   /** Ends a write: fills that overlapped it are refused (the stamp changes). */
-  private async _end(table: string): Promise<void> {
+  private async _end(table: string, mark: WriteMark): Promise<void> {
+    clearInterval(mark.renewal);
     this.writing.set(table, Math.max(0, (this.writing.get(table) ?? 1) - 1));
     this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
     if (this.redisClient && this.cacheType === 'redis') {
       const n = this._names(table);
-      try { await this.redisClient.multi().decr(n.active).incr(n.stamp).exec(); } catch { this.redisAvailable = false; }
+      try {
+        await this._redisCall(() => this.redisClient!.eval(END, {
+          keys: [n.active, n.stamp, mark.key], arguments: [mark.stamp === undefined ? '0' : '1'],
+        }));
+      } catch { this.redisAvailable = false; }
     }
   }
 
   /** True when the table has cached queries (else a write needs no affected-row read). */
   private async _hasEntries(table: string): Promise<boolean> {
     if (this._usesRedis()) {
-      try { return (await this.redisClient!.hLen(this._names(table, (await this._ns(table)).ver).index)) > 0; } catch { return true; }
+      try {
+        const index = this._names(table, (await this._ns(table)).ver).index;
+        return (await this._redisCall(() => this.redisClient!.hLen(index))) > 0;
+      } catch { return true; }
     }
     return (this.tableCaches[table]?.size ?? 0) > 0;
   }
@@ -331,9 +423,9 @@ export class CacheWrapper extends IDatabase {
     if (this._usesRedis()) {
       try {
         const index = this._names(table, (await this._ns(table)).ver).index;
-        const all = await this.redisClient!.hGetAll(index);
+        const all = await this._redisCall(() => this.redisClient!.hGetAll(index));
         const drop = Object.keys(all).filter(k => hits(all[k], rows));
-        if (drop.length) await this.redisClient!.multi().del(drop).hDel(index, drop).exec();
+        if (drop.length) await this._redisCall(() => this.redisClient!.multi().del(drop).hDel(index, drop).exec());
       } catch { await this._clearCache(table); this.redisAvailable = false; }
     }
     const cache = this.tableCaches[table];
@@ -399,7 +491,7 @@ export class CacheWrapper extends IDatabase {
    */
   private async _write<R>(table: string, op: string, where: Record<string, any> | null, run: () => Promise<R>,
     rows: (old: any[] | null, result: R | undefined) => Promise<any[] | null> | any[] | null): Promise<R> {
-    await this._begin(table);
+    const mark = await this._begin(table);
     let result: R | undefined;
     try {
       const before = where && stableKey(where);
@@ -420,19 +512,20 @@ export class CacheWrapper extends IDatabase {
           else if (r && old && !old.length && Object.keys(where).some(f => where[f] !== undefined && plainEq(where, f) === undefined)) r = null;
           else if (r) r = [...r, plainRow(where)];
         }
-        await this._invalidate(table, r);
+        await this._invalidate(table, r && !(await this._overlapped(table, mark)) ? r : null);
       }
     } finally {
-      await this._end(table);
+      await this._end(table, mark);
     }
   }
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
     // the row as stored (database defaults, before* hook changes), read back by its id
+    const input = { ...data };
     return this._write(table, 'insert', null, () => this.db.insert(table, data), async (_, id) => {
       if (id === undefined || id === null) return null;
       const row = await this.db.selectOne(table, { _id: id });
-      return row ? [row] : null;
+      return row ? [row, { ...row, ...input }] : null;
     });
   }
 
@@ -443,11 +536,12 @@ export class CacheWrapper extends IDatabase {
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
     // an upsert: the matching rows change, or a row is inserted; that one is read back as stored
+    const input = { ...plainRow(where), ...data };
     return this._write(table, 'set', where, () => this.db.set(table, data, where), async old => {
       if (!old) return null;
       if (old.length) return [...old, ...old.map(r => ({ ...r, ...data }))];
       const now = await this.db.select(table, where, { limit: MAX_ROWS + 1 });
-      return now.length && now.length <= MAX_ROWS ? now : null;
+      return now.length && now.length <= MAX_ROWS ? [...now, ...now.map(row => ({ ...row, ...input }))] : null;
     });
   }
 

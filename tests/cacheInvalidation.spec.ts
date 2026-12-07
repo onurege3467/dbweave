@@ -115,6 +115,32 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
     expect(reads()).toBe(n + 1); // re-read, not served from the cache
   });
 
+  test.each([['æ', 'ae'], ['ss', 'ß']])('drops a cached %s predicate when writing %s', async (query, name) => {
+    await db.select('users', { name: query });
+    const n = reads();
+    await db.insert('users', { userID: 9, name });
+    await db.select('users', { name: query });
+    expect(reads()).toBe(n + 1);
+  });
+
+  test('overlapping writes cannot leave a stale empty result based on their before images', async () => {
+    const where = { name: 'z', score: 5 };
+    expect(await db.select('users', where)).toEqual([]);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const beforeUpdate = new Promise<void>(r => { entered = r; });
+    db.on('beforeUpdate', async () => { entered(); await gate; });
+    const update = db.update('users', { name: 'z' }, { userID: 1 });
+    try {
+      await beforeUpdate;
+      await db.increment('users', { score: 5 }, { userID: 1 });
+    } finally {
+      release();
+      await update;
+    }
+    expect(await db.select('users', where)).toHaveLength(1);
+  });
+
   test('Date and dotted-path wheres are dropped on every write', async () => {
     await db.select('users', { at: new Date('2026-01-01T00:00:00Z') });
     await db.select('users', { 'profile.role': 'admin' });
@@ -187,6 +213,23 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
   });
 });
 
+test('SQLite insert invalidates queries for both its input text and stored defaults', async () => {
+  const db: any = createDatabase({ adapter: 'sqlite', config: { path: tmp(), cache: { type: 'memory' } } } as any);
+  try {
+    await db.db.query("CREATE TABLE users (_id INTEGER PRIMARY KEY, value TEXT, status TEXT DEFAULT 'active')");
+    const text = '{ "key": 1 }';
+    expect(await db.select('users', { value: text })).toEqual([]);
+    expect(await db.select('users', { status: 'active' })).toEqual([]);
+    expect(await db.select('users', { value: text, status: 'active' })).toEqual([]);
+    await db.insert('users', { value: text });
+    expect(await db.select('users', { value: text })).toHaveLength(1);
+    expect(await db.select('users', { status: 'active' })).toHaveLength(1);
+    expect(await db.select('users', { value: text, status: 'active' })).toHaveLength(1);
+  } finally {
+    await db.close();
+  }
+});
+
 (redisCache ? describe : describe.skip)('row-level invalidation across processes (shared Redis)', () => {
   test('a write in one instance drops only the matching entry another instance cached', async () => {
     const file = tmp(), cache = { ...redisCache, keyPrefix: `cx${Date.now()}:` };
@@ -229,6 +272,113 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
     b.db.selectOne = orig;
     expect((await b.selectOne('users', { userID: 1 })).name).toBe('new'); // but it was not stored
     await a.close(); await b.close();
+  });
+
+  test('writes from separate wrappers detect an overlap even after one finishes', async () => {
+    const file = tmp(), cache = { ...redisCache, type: 'redis' as const, keyPrefix: `co${Date.now()}:` };
+    const options = { adapter: 'sqlite', config: { path: file, cache } } as const;
+    const a = createDatabase(options), b = createDatabase(options);
+    try {
+      await ready();
+      await a.insert('users', { name: 'a', score: 0 });
+      const where = { name: 'z', score: 5 };
+      expect(await b.select('users', where)).toEqual([]);
+      let release!: () => void, entered!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      const started = new Promise<void>(r => { entered = r; });
+      a.on('beforeUpdate', async () => { entered(); await gate; });
+      const update = a.update('users', { name: 'z' }, { name: 'a' });
+      try {
+        await started;
+        await b.increment('users', { score: 5 }, { name: 'a' });
+        const n = `${cache.keyPrefix}v2:users`;
+        const c = (b as any).redisClient;
+        const afterIncrement = await c.get(n);
+        release();
+        await update;
+        expect(await c.get(n)).not.toBe(afterIncrement); // A also clears, using the changed stamp
+      } finally {
+        release();
+        await update;
+      }
+      expect(await b.select('users', where)).toHaveLength(1);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  test('an unmarked writer does not decrement another writer’s active count', async () => {
+    const cache = { ...redisCache, keyPrefix: `cm${Date.now()}:` };
+    const a: any = open(cache).db, b: any = open(cache).db;
+    await ready();
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const started = new Promise<void>(r => { entered = r; });
+    a.on('beforeInsert', async () => { entered(); await gate; });
+    const write = a.insert('users', { name: 'a' });
+    const active = `${cache.keyPrefix}a:users`, stamp = `${cache.keyPrefix}w:users`;
+    try {
+      await started;
+      jest.spyOn(b.redisClient, 'eval').mockRejectedValueOnce(new Error('mark failed'));
+      await b.insert('users', { name: 'b' });
+      expect(await a.redisClient.get(active)).toBe('1');
+      expect(await a.redisClient.get(stamp)).toBe('1');
+    } finally {
+      release();
+      await write;
+      try { expect(await a.redisClient.get(active)).toBe('0'); }
+      finally { await a.close(); await b.close(); }
+    }
+  });
+
+  test('an active writer renews its Redis lease until the database write finishes', async () => {
+    const cache = { ...redisCache, keyPrefix: `cl${Date.now()}:` };
+    const db: any = open(cache).db;
+    await ready();
+    const interval = global.setInterval;
+    let renew!: () => Promise<void>;
+    const timer = jest.spyOn(global, 'setInterval').mockImplementation(((fn: () => Promise<void>, ms: number) => {
+      renew = fn;
+      return interval(fn, ms);
+    }) as typeof setInterval);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const started = new Promise<void>(r => { entered = r; });
+    db.on('beforeInsert', async () => { entered(); await gate; });
+    const write = db.insert('users', { name: 'saved' });
+    const active = `${cache.keyPrefix}a:users`;
+    try {
+      await started;
+      const [mark] = await db.redisClient.keys(`${active}:*`);
+      for (const key of [active, mark]) await db.redisClient.expire(key, 5);
+      await renew();
+      for (const key of [active, mark]) expect(await db.redisClient.ttl(key)).toBeGreaterThan(5);
+      expect(await db.redisClient.get(active)).toBe('1');
+    } finally {
+      release();
+      timer.mockRestore();
+      await write;
+      await db.close();
+    }
+  });
+
+  test('a stalled Redis completion cannot hold a committed write open', async () => {
+    const cache = { ...redisCache, keyPrefix: `ct${Date.now()}:` };
+    const db: any = open(cache).db;
+    await ready();
+    const run = db.redisClient.eval.bind(db.redisClient);
+    const never = new Promise(() => {});
+    const redisEval = jest.spyOn(db.redisClient, 'eval').mockImplementation((...args: any[]) =>
+      args[0].includes("redis.call('decr'") ? never : run(...args));
+    try {
+      await expect(db.insert('users', { name: 'saved' })).resolves.toBe(1);
+      expect(await db.db.count('users', { name: 'saved' })).toBe(1);
+      expect(redisEval.mock.results.some(r => r.value === never)).toBe(true);
+    } finally {
+      redisEval.mockRestore();
+      await db.close();
+    }
   });
 
   test('an entry missing from the index (1.1 format, or evicted) is never served', async () => {

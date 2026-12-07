@@ -5,6 +5,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { createDatabase, ZPackDatabase } from '../src';
+import * as fsutil from '../src/core/fsutil';
 import { zpackCommand } from '../src/cli/commands/zpack';
 dotenv.config({ path: process.env.DOTENV_PATH || '.env' });
 
@@ -34,6 +35,43 @@ describe.each(['json', 'toon'])('%s: a write accepted during close() (PR #4: "Sh
     expect((await again.select('t')).map((r: any) => r.a).sort()).toEqual([1, 2]);
     await again.close();
   });
+  test('waits for a newer snapshot queued by a debounce during the first save', async () => {
+    const f = path.join(dir(), `db.${adapter}`);
+    const db: any = createDatabase({ adapter, config: { path: f } } as any);
+    const atomic = fsutil.writeFileAtomic;
+    let releaseFirst!: () => void, releaseSecond!: () => void, startSecond!: () => void;
+    const first = new Promise<void>(r => { releaseFirst = r; });
+    const second = new Promise<void>(r => { releaseSecond = r; });
+    const secondStarted = new Promise<void>(r => { startSecond = r; });
+    const writes = jest.spyOn(fsutil, 'writeFileAtomic')
+      .mockImplementationOnce(async (...args) => { await first; await atomic(...args); })
+      .mockImplementationOnce(async (...args) => { startSecond(); await second; await atomic(...args); });
+
+    await db.insert('t', { a: 1 });
+    const closing = db.close();
+    let closed = false;
+    const completed = closing.then(() => { closed = true; });
+    try {
+      await db.insert('t', { a: 2 });
+      const queued = db._saveNow(); // the action the debounce timer takes
+      releaseFirst();
+      await secondStarted;
+      await new Promise(r => setImmediate(r));
+      expect(closed).toBe(false);
+      releaseSecond();
+      await queued;
+      await completed;
+      const again = createDatabase({ adapter, config: { path: f } } as any);
+      expect((await again.select('t')).map(r => r.a).sort()).toEqual([1, 2]);
+      await again.close();
+    } finally {
+      releaseFirst();
+      releaseSecond();
+      await completed;
+      writes.mockRestore();
+    }
+  });
+
 });
 
 describe('ZPack (PR #4 review)', () => {
@@ -74,7 +112,11 @@ describe('ZPack (PR #4 review)', () => {
     const len = 0x505a, body = len - 4;
     const pairs: [string, string][] = [['', ''], ['', '']];
     let used = 4;
-    for (let i = 0; body - used > 259 + 255; i++, used += 259) pairs.push([String(i).padStart(2, '0'), 'x'.repeat(255)]); // 2-byte key, 255-byte value
+    for (let i = 0; body - used > 259; i++) {
+      const size = Math.min(255, body - used - 8); // two pairs each need four overhead bytes
+      pairs.push([String(i).padStart(2, '0'), 'x'.repeat(size)]);
+      used += size + 4;
+    }
     const rest = body - used; // one last pair ('zz' + value) fills it exactly
     expect(rest - 4).toBeLessThanOrEqual(255);
     pairs.push(['zz', 'y'.repeat(rest - 4)]);
