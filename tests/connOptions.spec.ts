@@ -37,6 +37,7 @@ import { MySQLDatabase } from '../src/adapters/mysql';
 import { MongoDBDatabase } from '../src/adapters/mongodb';
 import { RedisDatabase } from '../src/adapters/redis';
 import { CacheWrapper } from '../src/core/cacheWrapper';
+import type { DatabaseOptions } from '../src/core/types';
 
 const flush = () => new Promise(r => setImmediate(r));
 beforeEach(() => { for (const k in calls) calls[k] = []; });
@@ -142,5 +143,17 @@ describe('connection options', () => {
     new CacheWrapper({} as any, { type: 'redis', url: 'rediss://u:p@h:6380', username: 'u', ssl: { servername: 'h' } });
     await flush();
     expect(calls.redis[0]).toMatchObject({ url: 'rediss://u:p@h:6380', username: 'u', socket: { tls: true, servername: 'h' } });
+  });
+
+  test('types: every connection option is accepted in createDatabase options', () => {
+    // compile-time check (ts-jest type-checks this file): an unknown key would fail the suite
+    const opts: DatabaseOptions[] = [
+      { adapter: 'postgres', config: { url: 'postgresql://h/d', ssl: { ca: 'x' } } },
+      { adapter: 'mysql', config: { uri: 'mysql://h/d', ssl: true } },
+      { adapter: 'mongodb', config: { host: 'h', username: 'u', password: 'p', ssl: true } },
+      { adapter: 'redis', config: { uri: 'rediss://h', username: 'u', ssl: true } },
+      { adapter: 'json', config: { path: 'x.json', cache: { type: 'redis', url: 'rediss://h', uri: 'rediss://h', username: 'u', password: 'p', db: 1, keyPrefix: 'k:', connectTimeout: 1000, ssl: { servername: 'h' } } } },
+    ];
+    expect(opts).toHaveLength(5);
   });
 });
