@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<path d="M72 64 H184 V100 A56 10 0 0 1 72 100 Z" fill="#4F46E5"/>
+<path d="M72 76 A56 10 0 0 0 184 76" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<path d="M72 88 A56 10 0 0 0 184 88" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<path d="M72 108 H184 V144 A56 10 0 0 1 72 144 Z" fill="#14B8A6"/>
+<path d="M72 120 A56 10 0 0 0 184 120" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<path d="M72 132 A56 10 0 0 0 184 132" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<path d="M72 152 H184 V188 A56 10 0 0 1 72 188 Z" fill="#F59E0B"/>
+<path d="M72 164 A56 10 0 0 0 184 164" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<path d="M72 176 A56 10 0 0 0 184 176" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="3"/>
+<rect x="52" y="40" width="152" height="22" rx="11" fill="#1C2024"/>
+<rect x="52" y="196" width="152" height="22" rx="11" fill="#1C2024"/>
+<path d="M184 176 C214 176 214 140 232 140" fill="none" stroke="#F59E0B" stroke-width="10" stroke-linecap="round"/>
+</svg>
