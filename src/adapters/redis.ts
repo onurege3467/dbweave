@@ -28,8 +28,8 @@ export class RedisDatabase extends IDatabase {
     this.client = createClient({
       url: this.config.url || this.config.uri,
       socket: {
-        host: this.config.host || '127.0.0.1',
-        port: this.config.port || 6379,
+        // a URL names the whole endpoint: host/port are not mixed into it (a URL without a port means 6379)
+        ...(!(this.config.url || this.config.uri) && { host: this.config.host || '127.0.0.1', port: this.config.port || 6379 }),
         connectTimeout: 5000,
         reconnectStrategy: false,
         ...(this.config.ssl && { tls: true, ...(typeof this.config.ssl === 'object' && this.config.ssl) }),

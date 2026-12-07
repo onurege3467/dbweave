@@ -81,8 +81,8 @@ export class CacheWrapper extends IDatabase {
     const redisConfig = {
       url: options.url || options.uri,
       socket: {
-        host: options.host || '127.0.0.1',
-        port: options.port || 6379,
+        // a URL names the whole endpoint: host/port are not mixed into it (a URL without a port means 6379)
+        ...(!(options.url || options.uri) && { host: options.host || '127.0.0.1', port: options.port || 6379 }),
         connectTimeout: options.connectTimeout || 5000,
         ...(options.ssl && { tls: true, ...(typeof options.ssl === 'object' && options.ssl) }),
       },

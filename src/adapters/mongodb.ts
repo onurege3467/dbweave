@@ -19,8 +19,9 @@ export class MongoDBDatabase extends IDatabase {
       connectTimeoutMS: 5000,
       // credentials of a host/port config (a URL carries its own)
       ...(!(config.url || config.uri) && config.username && { auth: { username: config.username, password: config.password } }),
-      // ssl means checked TLS: URL options that turn the checks off are overridden unless the ssl object asks for them
-      ...(config.ssl && { tls: true, tlsInsecure: false, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false, ...(typeof config.ssl === 'object' && config.ssl) }),
+      // ssl means checked TLS: URL options that turn the checks off are overridden unless the ssl object asks for
+      // them. The driver refuses tlsInsecure next to the two granular flags, so only those are set.
+      ...(config.ssl && { tls: true, ...(!(typeof config.ssl === 'object' && 'tlsInsecure' in config.ssl) && { tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false }), ...(typeof config.ssl === 'object' && config.ssl) }),
     });
 
     // Every operation awaits this; a failed connect rejects them all instead of queueing forever.

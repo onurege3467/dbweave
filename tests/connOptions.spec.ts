@@ -154,10 +154,32 @@ describe('connection options', () => {
 
   test('mongodb: ssl turns off URL options that skip certificate checks', () => {
     new MongoDBDatabase({ url: 'mongodb://h/?tlsAllowInvalidCertificates=true', ssl: true });
-    expect(calls.mongo[0]).toMatchObject({ tls: true, tlsInsecure: false, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false });
+    expect(calls.mongo[0]).toMatchObject({ tls: true, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false });
+    expect('tlsInsecure' in calls.mongo[0]).toBe(false);
     calls.mongo = [];
     new MongoDBDatabase({ url: 'mongodb://h', ssl: { tlsAllowInvalidHostnames: true } }); // an explicit opt-out stays
     expect(calls.mongo[0].tlsAllowInvalidHostnames).toBe(true);
+  });
+
+  test('mongodb: the real driver accepts every ssl form the adapter builds', () => {
+    const { MongoClient } = jest.requireActual('mongodb');
+    const forms: any[] = [true, { tlsCAFile: __filename }, { tlsAllowInvalidHostnames: true }, { tlsInsecure: true }];
+    for (const ssl of forms) {
+      calls.mongo = [];
+      // tlsInsecure next to the URL's granular flag is the user's own conflict, which the driver rightly refuses
+      new MongoDBDatabase({ url: ssl.tlsInsecure ? 'mongodb://h' : 'mongodb://h/?tlsAllowInvalidCertificates=true', ssl });
+      const { uri, ...o } = calls.mongo[0];
+      const c = new MongoClient(uri, o); // throws on conflicting TLS options
+      if (ssl === true) expect(c.options).toMatchObject({ tls: true, rejectUnauthorized: true }); // the URL's opt-out is overridden
+    }
+  });
+
+  test('redis adapter and cache: a URL is not mixed with host/port', async () => {
+    const db = new RedisDatabase({ url: 'rediss://u:p@new-host', host: 'old', port: 7000 });
+    await (db as any)._ensureConnection();
+    new CacheWrapper({} as any, { type: 'redis', uri: 'redis://new-host', host: 'old', port: 7000 });
+    await flush();
+    for (const o of calls.redis) { expect(o.socket.host).toBeUndefined(); expect(o.socket.port).toBeUndefined(); }
   });
 
   test('redis adapter: with a URL no separate credentials are sent', async () => {
