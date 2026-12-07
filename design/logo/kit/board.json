@@ -1,0 +1,31 @@
+{
+  "brand": "dbweave",
+  "tagline": "One API for every database",
+  "brief": "dbweave, JSON, SQLite, MySQL, PostgreSQL, MongoDB, Redis ve dosya tabanlı depolamaya tek bir API veren açık kaynak bir Node.js kütüphanesi. Logo karakterli, renkli ve hatırlanır olmalı; veritabanı silindiri klişesine düşmemeli.",
+  "adjectives": ["birleştirici", "güvenilir", "samimi", "geliştirici dostu"],
+  "criteria": "Silindir klişesinden ayrılsın, 16 px'te tanınsın, tek renkte çalışsın, README ve terminalde iyi dursun.",
+  "industry": "software",
+  "nav": ["Docs", "Adapters", "GitHub"],
+  "brand_color": "#4F46E5",
+  "greyscale": false,
+  "designer": "dbweave",
+  "round": 3,
+  "concepts": [
+    {
+      "name": "Makara",
+      "symbol": "dbweave-symbol.svg",
+      "lockup": "dbweave-horizontal.svg",
+      "symbol_on_tile": "icons/dbweave-app-icon.svg",
+      "lockup_on_dark": "dbweave-horizontal-dark.svg",
+      "tile_color": "#EEF0FF",
+      "idea": "Veritabanı bir iplik makarası: üç renkli disk üç veritabanı, uçtan çıkan iplik tek API.",
+      "rationale": [
+        "Silindir ve 'weave' tek nesnede birleşiyor",
+        "Üç renk adaptörleri, iplik ortak API'yi anlatır",
+        "Özel çizilmiş monoline yazı: font lisansı gerekmez"
+      ]
+    }
+  ],
+  "recommendation": "Makara: eğlenceli, anlamlı ve bu kategoride hiçbir kütüphaneye benzemiyor.",
+  "next_steps": ["README ve npm sayfasında yeni logo", "GitHub sosyal önizleme görseli", "Wiki başlıkları"]
+}

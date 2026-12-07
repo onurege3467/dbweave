@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 532 356" role="img" aria-label="dbweave">
+<title>dbweave</title>
+<g transform="translate(137.9 0)"><path d="M72 64 H184 V98 A56 9 0 0 1 72 98 Z" fill="#4F46E5"/>
+<path d="M72 76 A56 9 0 0 0 184 76" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 87 A56 9 0 0 0 184 87" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 108 H184 V142 A56 9 0 0 1 72 142 Z" fill="#14B8A6"/>
+<path d="M72 120 A56 9 0 0 0 184 120" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 131 A56 9 0 0 0 184 131" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 152 H184 V186 A56 9 0 0 1 72 186 Z" fill="#F59E0B"/>
+<path d="M72 164 A56 9 0 0 0 184 164" fill="none" stroke="#C97F06" stroke-width="3"/>
+<path d="M72 175 A56 9 0 0 0 184 175" fill="none" stroke="#C97F06" stroke-width="3"/>
+<rect x="52" y="38" width="152" height="24" rx="12" fill="#1C2024"/>
+<rect x="52" y="196" width="152" height="24" rx="12" fill="#1C2024"/>
+<path d="M184 177 C212 177 210 142 230 142" fill="none" stroke="#F59E0B" stroke-width="10" stroke-linecap="round"/></g>
+<g transform="translate(16.0 212.4) scale(0.62)">
+<circle cx="50.0" cy="150" r="38" fill="none" stroke="#4F46E5" stroke-width="24"/>
+<path d="M88.0 50 V200" fill="none" stroke="#4F46E5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M126.0 50 V200" fill="none" stroke="#4F46E5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="164.0" cy="150" r="38" fill="none" stroke="#4F46E5" stroke-width="24"/>
+<path d="M242.0 100 L268.0 200 L294.0 112 L320.0 200 L346.0 100" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M382.0 150 H458.0 A38 38 0 1 0 449.94 173.40" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="534.0" cy="150" r="38" fill="none" stroke="#1C2024" stroke-width="24"/>
+<path d="M572.0 100 V200" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M608.0 100 L638.0 200 L668.0 100" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M704.0 150 H780.0 A38 38 0 1 0 771.94 173.40" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

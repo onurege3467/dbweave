@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/onurege3467/dbweave/main/assets/logo.svg" alt="dbweave" width="320">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/onurege3467/dbweave/main/assets/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/onurege3467/dbweave/main/assets/logo.svg" alt="dbweave" width="340">
+  </picture>
 </p>
 
 <p align="center">

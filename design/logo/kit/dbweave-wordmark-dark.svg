@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 38 814.0 174" role="img" aria-label="dbweave">
+<title>dbweave</title>
+<circle cx="50.0" cy="150" r="38" fill="none" stroke="#8B7CF6" stroke-width="24"/>
+<path d="M88.0 50 V200" fill="none" stroke="#8B7CF6" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M126.0 50 V200" fill="none" stroke="#8B7CF6" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="164.0" cy="150" r="38" fill="none" stroke="#8B7CF6" stroke-width="24"/>
+<path d="M242.0 100 L268.0 200 L294.0 112 L320.0 200 L346.0 100" fill="none" stroke="#EDEEF0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M382.0 150 H458.0 A38 38 0 1 0 449.94 173.40" fill="none" stroke="#EDEEF0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="534.0" cy="150" r="38" fill="none" stroke="#EDEEF0" stroke-width="24"/>
+<path d="M572.0 100 V200" fill="none" stroke="#EDEEF0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M608.0 100 L638.0 200 L668.0 100" fill="none" stroke="#EDEEF0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M704.0 150 H780.0 A38 38 0 1 0 771.94 173.40" fill="none" stroke="#EDEEF0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
