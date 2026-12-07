@@ -145,7 +145,8 @@ export class JsonDatabase extends IDatabase {
     this._pending = data;
     this._saving = this._saving
       .then(() => writeFileAtomic(this.filePath, data))
-      .catch(error => { this.isDirty = true; console.error("JsonDB save error:", error); })
+      .then(() => { this._saveFailed = false; })
+      .catch(error => { this.isDirty = true; this._saveFailed = true; console.error("JsonDB save error:", error); })
       .finally(() => { if (this._pending === data) this._pending = null; });
     return this._saving;
   }
@@ -329,8 +330,13 @@ export class JsonDatabase extends IDatabase {
     return this.increment(table, incs, where);
   }
 
+  /** The last save failed (dirty for that reason, not because of a write made while it ran). */
+  private _saveFailed = false;
+
   async close(): Promise<void> {
     await this._saveNow();
+    // a write accepted while that save ran made it dirty again: save until it settles
+    for (let i = 0; this.isDirty && !this._saveFailed && !this._loadError && !this.txActive && i < 100; i++) await this._saveNow();
     // a failed save stays dirty: keep the exit-time retry, and tell the caller the data is not on disk
     if (this.isDirty) throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
     process.off('exit', this._onExit);
