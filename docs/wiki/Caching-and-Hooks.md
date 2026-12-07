@@ -20,8 +20,9 @@ createDatabase({
 | `keyPrefix` | `'db_cache:'` | Redis key prefix |
 
 - `select` and `selectOne` results are cached per table, keyed by `where` and options. Keys are built with object keys sorted at every depth, so `{ a, b }` and `{ b, a }` share an entry.
-- The Redis cache never runs `KEYS`: each table has a version number in its keys, and clearing a table bumps it with one `INCR`. Old entries expire by their TTL.
-- Every write to a table (`insert`, `update`, `set`, `delete`, `bulkInsert`, `increment`, `decrement`) clears that table's cache, even if it changed 0 rows.
+- **A write drops only the cached queries it can change.** Each cached query is stored with its `where`. Before an `update`, `delete`, `set`, `increment` or `decrement`, the cache reads the rows the write touches (only if the table has cached queries, at most 500 rows); after the write it drops the queries whose `where` matches one of those rows before or after the change, or the write's own `where`. `insert` and `bulkInsert` drop the queries the new rows match, and list queries such as `select('users')`. Other entries keep being served: updating `userID: 1` leaves the cached `userID: 2` alone, in this process and in every process sharing the Redis cache.
+- The check errs towards dropping: text compares case- and trailing-space-insensitively (as MySQL's default collation does), `"1"` and `1` count as equal, and a `where` it cannot check exactly (`$gt`/`$lt` on text or dates, values JSON cannot hold) is always dropped.
+- A write touching more than 500 rows, a failed row read, and transactions clear the whole table instead. The Redis cache never runs `KEYS`: a full clear moves the table to a new namespace in one command, and old entries expire by their TTL.
 - A transaction clears every table it wrote to once it commits, before the held `after*` hooks run, and also after a rollback.
 - A read that was in flight while the table was cleared does not store its (possibly stale) result.
 - If the Redis cache server is unreachable, the cache falls back to memory.

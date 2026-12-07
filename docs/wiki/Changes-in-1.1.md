@@ -1,5 +1,9 @@
 # Changes in 1.1
 
+## 1.2.0: row-level cache invalidation
+
+- A write no longer clears its table's whole cache: only the cached queries whose `where` can match a written row are dropped (see Caching and Hooks). Writes may run one extra read of the affected rows (up to 500) when the table has cached queries.
+
 1.1 is a drop-in upgrade. Behavior changes are listed so nothing surprises you.
 
 ## 1.1.1: hosted servers
