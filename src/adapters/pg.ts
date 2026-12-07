@@ -4,6 +4,16 @@ import { PostgreSQLConfig } from '../core/types';
 import { SchemaCache } from '../core/schemaCache';
 import { toSql, SqlDialect, sampleOf, sqlColumns, sqlTail, optionFields, SelectOptions } from '../core/query';
 
+/** The URL without its TLS parameters: pg lets those override an explicit `ssl` option. */
+const withoutTls = (url: string): string => {
+  const q = url.indexOf('?');
+  if (q < 0) return url;
+  const params = new URLSearchParams(url.slice(q + 1));
+  for (const k of ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'sslcompat', 'sslnegotiation']) params.delete(k);
+  const rest = params.toString();
+  return url.slice(0, q) + (rest ? '?' + rest : '');
+};
+
 /** Quotes a Postgres identifier. */
 const qi = (id: string | undefined) => '"' + String(id).replace(/"/g, '""') + '"';
 
@@ -21,7 +31,7 @@ export class PostgreSQLDatabase extends IDatabase {
       try {
         const url = config.url || config.uri;
         const conn = (database?: string) => url
-          ? { connectionString: url, ...(config.ssl !== undefined && { ssl: config.ssl }) }
+          ? (config.ssl !== undefined ? { connectionString: withoutTls(url), ssl: config.ssl } : { connectionString: url })
           : { host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database, ssl: config.ssl };
         // with a URL the database is the one it names, which must exist
         if (!url) {

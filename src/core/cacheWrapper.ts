@@ -79,7 +79,7 @@ export class CacheWrapper extends IDatabase {
 
   private async _initRedisCache(options: any): Promise<void> {
     const redisConfig = {
-      url: options.url,
+      url: options.url || options.uri,
       socket: {
         host: options.host || '127.0.0.1',
         port: options.port || 6379,

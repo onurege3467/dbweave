@@ -66,8 +66,14 @@ describe('connection options', () => {
     new PostgreSQLDatabase({ url: 'postgresql://u:p@h/d?sslmode=require', database: 'ignored', ssl: true });
     await flush();
     expect(calls.pg).toHaveLength(1);
-    expect(calls.pg[0]).toMatchObject({ connectionString: 'postgresql://u:p@h/d?sslmode=require', ssl: true });
+    expect(calls.pg[0]).toMatchObject({ connectionString: 'postgresql://u:p@h/d', ssl: true });
     expect(calls.pg[0].host).toBeUndefined();
+  });
+
+  test('pg: an explicit ssl wins over the URL\'s TLS parameters, other parameters stay', async () => {
+    new PostgreSQLDatabase({ url: 'postgresql://u:p@h/d?sslmode=require&application_name=x&sslrootcert=/a', ssl: { ca: 'CA' } });
+    await flush();
+    expect(calls.pg[0]).toEqual({ connectionString: 'postgresql://u:p@h/d?application_name=x', ssl: { ca: 'CA' }, max: 10 });
   });
 
   test('pg: a URL without ssl leaves TLS to the URL', async () => {
@@ -79,9 +85,9 @@ describe('connection options', () => {
   test('mysql: ssl true becomes an options object on both connections', async () => {
     new MySQLDatabase({ host: 'h', username: 'u', password: 'p', database: 'd', ssl: true });
     await flush();
-    expect(calls.mysqlConn[0]).toMatchObject({ host: 'h', user: 'u', ssl: {} });
+    expect(calls.mysqlConn[0]).toMatchObject({ host: 'h', user: 'u', ssl: { verifyIdentity: true } });
     expect(calls.mysqlConn[0].database).toBeUndefined();
-    expect(calls.mysqlPool[0]).toMatchObject({ host: 'h', database: 'd', ssl: {} });
+    expect(calls.mysqlPool[0]).toMatchObject({ host: 'h', database: 'd', ssl: { verifyIdentity: true } });
   });
 
   test('mysql: no ssl sets none', async () => {
@@ -116,6 +122,14 @@ describe('connection options', () => {
     const db = new RedisDatabase({ host: 'h', username: 'default', password: 'p', ssl: true });
     await (db as any)._ensureConnection();
     expect(calls.redis[0]).toMatchObject({ username: 'default', password: 'p', socket: { host: 'h', tls: true } });
+  });
+
+  test('redis adapter and cache: uri works like url', async () => {
+    const db = new RedisDatabase({ uri: 'redis://h:1' });
+    await (db as any)._ensureConnection();
+    new CacheWrapper({} as any, { type: 'redis', uri: 'redis://h:2' });
+    await flush();
+    expect(calls.redis.map(o => o.url)).toEqual(['redis://h:1', 'redis://h:2']);
   });
 
   test('redis adapter: no ssl, no tls', async () => {

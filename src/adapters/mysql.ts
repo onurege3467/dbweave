@@ -102,7 +102,8 @@ export class MySQLDatabase extends IDatabase {
   /** Connection options: the URL if given, else host/port/credentials; `withDb` false leaves the database out. */
   private _conn(withDb = true): Record<string, any> {
     const c = this.config, url = c.url || c.uri;
-    const ssl = c.ssl === true ? {} : c.ssl || undefined; // mysql2 turns TLS on with an options object
+    // mysql2 turns TLS on with an options object; it checks the hostname only with verifyIdentity
+    const ssl = c.ssl === true ? { verifyIdentity: true } : c.ssl || undefined;
     if (url) return { uri: url, ...(ssl && { ssl }) };
     return { host: c.host || 'localhost', port: c.port || 3306, user: c.username, password: c.password, ...(withDb && { database: c.database }), ...(ssl && { ssl }) };
   }

@@ -26,7 +26,7 @@ export class RedisDatabase extends IDatabase {
   private _ensureConnection(): Promise<void> {
     if (this._connectionPromise) return this._connectionPromise;
     this.client = createClient({
-      url: this.config.url,
+      url: this.config.url || this.config.uri,
       socket: {
         host: this.config.host || '127.0.0.1',
         port: this.config.port || 6379,
