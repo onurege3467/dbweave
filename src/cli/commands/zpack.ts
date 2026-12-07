@@ -10,15 +10,18 @@ export const zpackCommand = new Command().name('zpack');
 zpackCommand
   .command('vacuum')
   .description('Compact a ZPack binary file to save disk space')
-  .argument('<file>', 'ZPack file path')
-  .action(async (file) => {
+  .argument('<file>', 'ZPack file path (stop every process that writes to it first)')
+  .option('-c, --compression', 'deflate the rewritten documents (as with the `compression` config option)')
+  .action(async (file, opts: { compression?: boolean }) => {
     const spinner = ora(`Vacuuming ${file}...`).start();
     const startSize = fs.existsSync(file) ? fs.statSync(file).size : 0;
 
     try {
       if (!fs.existsSync(file)) throw new Error(`${file} does not exist`);
+      // a writer may still own it: opening would roll its transaction back
+      if (fs.existsSync(file + '.tx')) throw new Error(`${file}.tx exists: a transaction is open or was interrupted. Stop every writer, open the database once to recover, then retry`);
       // the file given on the command line, not the one in dbweave.config.json
-      const db = new ZPackAdapter({ path: file });
+      const db = new ZPackAdapter({ path: file, compression: !!opts.compression });
       await db.vacuum();
       await db.close();
 

@@ -227,9 +227,12 @@ export class MySQLDatabase extends IDatabase {
       const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
       return { n: result.affectedRows, first: Number(result.insertId) };
     });
-    // generated ids are handed out in row order from insertId; rows with their own _id keep it
+    // Rows with their own _id keep it. MySQL generates one for a missing, null or 0 _id (unless
+    // NO_AUTO_VALUE_ON_ZERO); InnoDB hands a multi-row INSERT's generated ids out in row order from
+    // insertId (consecutive with innodb_autoinc_lock_mode 0/1, and with 2 for a single statement
+    // like this one when no other session inserts into the table at the same time).
     let k = 0;
-    await this.finishBulk(table, dataArray.map(d => (d._id != null ? { ...d } : { _id: affected.first + k++, ...d })));
+    await this.finishBulk(table, dataArray.map(d => (d._id != null && d._id !== 0 ? { ...d } : { ...d, _id: affected.first + k++ })));
     return affected.n;
   }
 

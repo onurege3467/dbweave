@@ -702,3 +702,65 @@ describe('JSON close keeps the exit retry when the save fails', () => {
     expect(process.listenerCount('exit')).toBe(before - 1);
   });
 });
+
+// ---------------------------------------------------------------- second review round
+describe('review round 2', () => {
+  test('stableKey: $eq operands and orderBy keep their key order', () => {
+    expect(stableKey({ a: { $eq: { x: 1, y: 2 } } })).not.toBe(stableKey({ a: { $eq: { y: 2, x: 1 } } }));
+    expect(stableKey({ a: { $in: [{ x: 1, y: 2 }] } })).not.toBe(stableKey({ a: { $in: [{ y: 2, x: 1 }] } }));
+    expect(stableKey({ a: { $gt: 1, $lt: 5 } })).toBe(stableKey({ a: { $lt: 5, $gt: 1 } }));
+    expect(stableKey({ orderBy: { a: 'asc', b: 'desc' } }, 'lit')).not.toBe(stableKey({ orderBy: { b: 'desc', a: 'asc' } }, 'lit'));
+  });
+
+  test('ZPack: concurrent set() for one key inserts once', async () => {
+    const db = open('zpack', tmp('zpack'));
+    await Promise.all(Array.from({ length: 10 }, (_, i) => db.set('u', { v: i }, { k: 'same' })));
+    expect(await db.count('u', { k: 'same' })).toBe(1);
+    await db.close();
+  });
+
+  test('ZPack: indexed field with array values still matches like a scan', async () => {
+    const plain = open('zpack', tmp('zpack'));
+    const indexed = open('zpack', tmp('zpack'), { indexFields: { u: ['tags'] } });
+    for (const d of [plain, indexed]) {
+      await d.insert('u', { tags: ['a', 'b'] });
+      await d.insert('u', { tags: 'a' });
+    }
+    for (const q of ['a', 'a,b']) expect(await indexed.count('u', { tags: q })).toBe(await plain.count('u', { tags: q }));
+    await plain.close(); await indexed.close();
+  });
+
+  test('ZPack: vacuum refuses a file that is not a valid ZPack file', async () => {
+    const f = tmp('zpack');
+    const junk = Buffer.from('this is not a zpack database, just some text '.repeat(5));
+    fs.writeFileSync(f, junk);
+    const db: any = open('zpack', f);
+    await expect(db.vacuum()).rejects.toThrow(/not a valid ZPack/);
+    await db.close().catch(() => {});
+    expect(fs.readFileSync(f).subarray(0, junk.length).equals(junk)).toBe(true);
+  });
+
+  test('ZPack: a legacy file with an older footer in the middle still scans', async () => {
+    const f = tmp('zpack');
+    const rec = (id: number, v: string) => {
+      const k = Buffer.from('t'), vb = Buffer.from('u'), k2 = Buffer.from('_id'), v2 = Buffer.from(String(id)), k3 = Buffer.from('v'), v3 = Buffer.from(v);
+      const body = Buffer.concat([k, vb, k2, v2, k3, v3].reduce<Buffer[]>((acc, b, i) => (i % 2 === 0 ? acc.push(Buffer.from([b.length]), b) : acc.push(Buffer.from([b.length]), b), acc), []));
+      const h = Buffer.alloc(6); h.writeUInt16LE(4 + body.length, 0); h.writeUInt32LE(id, 2);
+      return Buffer.concat([h, body]);
+    };
+    const footer = Buffer.alloc(9 + 4); footer.write('ZPCK', 0, 'latin1'); footer.writeUInt8(1, 4); footer.writeUInt32LE(0, 5); footer.writeUInt32LE(9, 9);
+    fs.writeFileSync(f, Buffer.concat([rec(1, 'a'), footer, rec(2, 'b')]));
+    const db: any = open('zpack', f);
+    expect((await db.select('u', {}, { orderBy: { _id: 'asc' } })).map((r: any) => r.v)).toEqual(['a', 'b']);
+    await db.vacuum();
+    expect(await db.count('u')).toBe(2);
+    await db.close();
+  });
+
+  test('matcher never throws on objects with a non-callable toString', async () => {
+    const db = open('json', tmp('json'));
+    await db.insert('u', { p: { toString: 'x' } });
+    expect(await db.count('u', { p: 'x' })).toBe(0);
+    await db.close();
+  });
+});

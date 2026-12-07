@@ -81,6 +81,7 @@ export class ZPackDatabase {
       }
     }
     this._contentEnd = this.fileSize;
+    this._clean = true;
     const loaded = this._format === 2 ? await this._loadFooterV2() : await this._loadFooterV1();
     if (!loaded) await (this._format === 2 ? this._scanV2() : this._scanV1());
     this._footerCurrent = loaded;
@@ -111,15 +112,15 @@ export class ZPackDatabase {
       this._ensureOpen();
       // vacuum replaces the file a rollback would truncate
       if (this._inTx) throw new Error('ZPack: vacuum is not allowed during a transaction');
+      if (!this._clean) throw new Error(`ZPack: ${this.filePath} is not a valid ZPack file (records overrun its end); vacuum refused`);
       // a scratch file only this call owns (created exclusively), never an existing file
       const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.vacuum`;
       await (await fsp.open(tempPath, 'wx')).close();
       const tempDb = new ZPackDatabase(tempPath, { autoFlush: false, compression: this._compression });
       try {
         await tempDb.open();
-        const source = docs ?? new Map<number, Record<string, any> | null>();
-        if (!docs) for (const docId of this.index.keys()) source.set(docId, await this._read(docId));
-        for (const [docId, doc] of source) if (doc) await tempDb.insert(doc, docId);
+        if (docs) for (const [docId, doc] of docs) await tempDb.insert(doc, docId);
+        else for (const docId of this.index.keys()) { const doc = await this._read(docId); if (doc) await tempDb.insert(doc, docId); } // one at a time
         // one footer, synced: the copy is durable before it replaces the file
         await tempDb._enqueue(async () => { await tempDb._writeFooter(); await tempDb.fd!.sync(); });
         await tempDb.abort();
@@ -295,7 +296,8 @@ export class ZPackDatabase {
    */
   private async _flushAfterWrite(): Promise<void> {
     if (!this._autoFlush) return;
-    try { await this._writeFooter(); } catch { /* retried by the next write and by close() */ }
+    try { await this._writeFooter(); }
+    catch (e) { if (this._format === 1) throw e; /* v2: retried by the next write and by close(); a scan recovers */ }
   }
 
   /** Writes all of buf at pos (a short write is continued, never recorded as complete). */
@@ -512,17 +514,35 @@ export class ZPackDatabase {
     return true;
   }
 
+  /**
+   * Rebuilds a legacy file's index. Stops at a record that overruns the file; footers (`ZPCK`, left by
+   * earlier closes or autoFlush) are skipped. `_clean` records whether every byte parsed.
+   */
   private async _scanV1(): Promise<void> {
     let offset = 0n; const headerBuf = Buffer.alloc(6);
-    while (offset + 6n <= this.fileSize) {
+    while (offset < this.fileSize) {
+      if (offset + 13n <= this.fileSize) {
+        const tag = Buffer.alloc(9);
+        await this.fd!.read(tag, 0, 9, Number(offset));
+        if (tag.toString('latin1', 0, 4) === 'ZPCK' && tag.readUInt8(4) === 1) {
+          const len = 9n + BigInt(tag.readUInt32LE(5)) * 12n + 4n;
+          if (offset + len <= this.fileSize) { offset += len; continue; }
+        }
+      }
+      if (offset + 6n > this.fileSize) break;
       if ((await this.fd!.read(headerBuf, 0, 6, Number(offset))).bytesRead < 6) break;
       const payloadSize = headerBuf.readUInt16LE(0);
       const docId = headerBuf.readUInt32LE(2);
+      if (payloadSize < 4 || offset + BigInt(2 + payloadSize) > this.fileSize) break;
       if (payloadSize === 4) { this.index.delete(docId); this.deleted.add(docId); }
       else { this.index.set(docId, offset); this.deleted.delete(docId); }
       offset += BigInt(2 + payloadSize);
     }
+    this._clean = offset === this.fileSize;
   }
+
+  /** False when a legacy scan stopped before the end of the file (corrupt, or not a ZPack file). */
+  private _clean = true;
 }
 
 /**
@@ -533,6 +553,7 @@ export class ZPackDatabase {
  * never holds two live versions of a row.
  */
 interface Loc { table: string; id: number; row: Record<string, any> }
+const RETRY = Symbol('retry');
 
 export class ZPackAdapter extends IDatabase {
   private db: ZPackDatabase;
@@ -542,6 +563,8 @@ export class ZPackAdapter extends IDatabase {
   private keyIndex: Map<string, Map<number, number>> = new Map();
   private rowCache: Map<string, Map<number, any>> = new Map();
   private secondary: Map<string, Map<string, Map<string, Set<number>>>> = new Map();
+  /** table -> field -> rows whose value the index cannot hold (arrays, objects): always candidates */
+  private unindexed: Map<string, Map<string, Set<number>>> = new Map();
   private indexedFields: Map<string, Set<string>> = new Map();
   private _isClosing: boolean = false;
   private _executing: Promise<any> = Promise.resolve();
@@ -563,7 +586,7 @@ export class ZPackAdapter extends IDatabase {
     const res = await this.exclusive('_executing', async () => {
       await this.initPromise;
       // snapshot first: if it fails, no undo marker exists yet
-      const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary });
+      const state = structuredClone({ tableMaxId: this.tableMaxId, keyIndex: this.keyIndex, rowCache: this.rowCache, secondary: this.secondary, unindexed: this.unindexed });
       const file = await this.db.begin();
       tx = this.txView({ _executing: Promise.resolve() });
       return this.runTx(tx, fn, () => this.db.commit(), async () => {
@@ -672,7 +695,7 @@ export class ZPackAdapter extends IDatabase {
       const field = Object.keys(where)[0];
       const value = plainEq(where, field);
       const index = ZPackAdapter._indexable(value) ? this.secondary.get(table)?.get(field) : undefined;
-      if (index) ids = [...(index.get(ZPackAdapter._ixk(value)) ?? [])];
+      if (index) ids = [...(index.get(ZPackAdapter._ixk(value)) ?? []), ...(this.unindexed.get(table)?.get(field) ?? [])];
     }
     const out: any[] = [];
     for (const id of ids) {
@@ -698,7 +721,12 @@ export class ZPackAdapter extends IDatabase {
       if (!tableIndex.has(field)) tableIndex.set(field, new Map());
       const fieldMap = tableIndex.get(field)!;
       // null/missing is never indexed, so the text 'null' only finds rows that hold it
+      if (!this.unindexed.has(table)) this.unindexed.set(table, new Map());
+      const ui = this.unindexed.get(table)!;
+      if (!ui.has(field)) ui.set(field, new Set());
       if (oldData && ZPackAdapter._indexable(oldData[field])) fieldMap.get(ZPackAdapter._ixk(oldData[field]))?.delete(id);
+      ui.get(field)!.delete(id);
+      if (data[field] != null && !ZPackAdapter._indexable(data[field])) ui.get(field)!.add(id);
       if (ZPackAdapter._indexable(data[field])) {
         const key = ZPackAdapter._ixk(data[field]);
         if (!fieldMap.has(key)) fieldMap.set(key, new Set());
@@ -748,19 +776,35 @@ export class ZPackAdapter extends IDatabase {
   }
 
   async insert(table: string, data: Record<string, any>): Promise<number> {
+    return this._insert(table, data, null) as Promise<number>;
+  }
+
+  async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
+    return this._update(table, data, where, false) as Promise<number>;
+  }
+
+  /** `absent`: write only if no row matches it (else RETRY); checked in the same queued step. */
+  private async _insert(table: string, data: Record<string, any>, absent: Record<string, any> | null): Promise<number | typeof RETRY> {
     await this.runHooks('beforeInsert', table, data);
-    const row = await this._execute(() => this._put(table, data));
+    const row = await this._execute(async () => {
+      if (absent && (await this._rawSelect(table, absent)).length) return RETRY;
+      return this._put(table, data);
+    });
+    if (row === RETRY) return RETRY;
     await this.runHooks('afterInsert', table, structuredClone(row));
     return row._id;
   }
 
-  async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
+  /** `present`: when nothing matches, write nothing and return RETRY. */
+  private async _update(table: string, data: Record<string, any>, where: Record<string, any>, present: boolean): Promise<number | typeof RETRY> {
     await this.runHooks('beforeUpdate', table, { data, where });
     const affected = await this._execute(async () => {
       const rows = await this._rawSelect(table, where);
+      if (present && !rows.length) return RETRY;
       for (const row of rows) await this._replace(table, row, { ...row, ...data });
       return rows.length;
     });
+    if (affected === RETRY) return RETRY;
     await this.runHooks('afterUpdate', table, { affected });
     return affected;
   }
@@ -784,10 +828,17 @@ export class ZPackAdapter extends IDatabase {
     return affected;
   }
 
-  /** Upsert with the same hooks and results as every other adapter (update count, or the new id). */
+  /**
+   * Upsert with the same hooks and results as every other adapter (update count, or the new id).
+   * The insert-or-update decision is re-checked in the queued step that writes, so concurrent
+   * set() calls for one key never insert twice. Hooks run outside the queue (they may use the db).
+   */
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    const ex = await this.selectOne(table, where);
-    return ex ? this.update(table, data, where) : this.insert(table, { ...where, ...data });
+    for (;;) {
+      const ex = await this.selectOne(table, where);
+      const res = ex ? await this._update(table, data, where, true) : await this._insert(table, { ...where, ...data }, where);
+      if (res !== RETRY) return res;
+    }
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {

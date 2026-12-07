@@ -4,21 +4,30 @@ import type { RedisClientType } from 'redis';
 import { telemetry } from './telemetry';
 import type { SelectOptions } from './query';
 
+type KeyCtx = 'where' | 'ops' | 'lit';
+const isMap = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date);
+
 /**
- * Cache key of a `where`: field names and operators are sorted (their order never changes the
- * result), literal values keep their key order (MongoDB compares embedded documents in order).
- * `$and` / `$or` / `$nor` members are where-objects again. Undefined members are left out.
+ * Cache key of a `where` (`ctx` 'where') or of literal data (`ctx` 'lit', e.g. options).
+ * Field names in a where and operator names in an operator map are sorted: their order never
+ * changes the result. Literal values, operator operands included, keep their key order (MongoDB
+ * compares embedded documents in order, and orderBy priority is key order). `$and` / `$or` / `$nor`
+ * members are where-objects again. Undefined members are left out.
  */
-export function stableKey(v: any, sort = true): string {
+export function stableKey(v: any, ctx: KeyCtx | boolean = 'where'): string {
+  const c: KeyCtx = ctx === true ? 'where' : ctx === false ? 'lit' : ctx;
   if (v instanceof Date) return JSON.stringify(v.toISOString());
-  if (Array.isArray(v)) return '[' + v.map(x => (x === undefined ? 'null' : stableKey(x, sort))).join(',') + ']';
-  if (v !== null && typeof v === 'object') {
+  if (Array.isArray(v)) return '[' + v.map(x => (x === undefined ? 'null' : stableKey(x, c === 'where' ? 'where' : 'lit'))).join(',') + ']';
+  if (isMap(v)) {
     let keys = Object.keys(v).filter(k => v[k] !== undefined);
-    if (sort) keys = keys.sort();
+    if (c !== 'lit') keys = keys.sort();
     return '{' + keys.map(k => {
-      // a field's value is a literal unless it is an operator object; logical operators hold where-objects
-      const inner = k === '$and' || k === '$or' || k === '$nor' ? true
-        : sort && v[k] !== null && typeof v[k] === 'object' && !Array.isArray(v[k]) && !(v[k] instanceof Date) && Object.keys(v[k]).every(x => x.startsWith('$'));
+      let inner: KeyCtx = 'lit';
+      if (c === 'where') {
+        // a field's value is an operator map when every key is an operator, else a literal
+        inner = k === '$and' || k === '$or' || k === '$nor' ? 'where'
+          : isMap(v[k]) && Object.keys(v[k]).length > 0 && Object.keys(v[k]).every(x => x.startsWith('$')) ? 'ops' : 'lit';
+      }
       return JSON.stringify(k) + ':' + stableKey(v[k], inner);
     }).join(',') + '}';
   }
@@ -113,9 +122,11 @@ export class CacheWrapper extends IDatabase {
   private async _key(table: string, kind: 'all' | 'one', where: Record<string, any> | null, options?: SelectOptions): Promise<string> {
     const t = encodeURIComponent(table);
     const ver = this._usesRedis() ? await this._version(t) : '0';
-    const key = `${t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options, false) : ''}`;
+    const key = `${t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options, 'lit') : ''}`;
     return this._usesRedis() ? `${this.keyPrefix}${key}` : key;
   }
+
+  private static _fresh(): string { return `${Date.now().toString(36)}.${process.pid}.${Math.random().toString(36).slice(2)}`; }
 
   private _usesRedis(): boolean { return this.cacheType === 'redis' && this.redisAvailable && !!this.redisClient; }
 
@@ -127,7 +138,7 @@ export class CacheWrapper extends IDatabase {
       if (v !== null) return v;
       // missing (first use, or evicted under memory pressure): a new unique namespace, so entries
       // cached under an earlier version are never read again
-      await this.redisClient!.set(k, `${Date.now()}${Math.floor(Math.random() * 1e6)}`, { NX: true });
+      await this.redisClient!.set(k, CacheWrapper._fresh(), { NX: true });
       return (await this.redisClient!.get(k)) ?? '0';
     } catch { this.redisAvailable = false; return 'mem'; }
   }
@@ -171,8 +182,9 @@ export class CacheWrapper extends IDatabase {
   private async _clearCache(table: string): Promise<void> {
     this.epoch++;
     if (this._usesRedis()) {
-      // O(1): old entries become unreachable and expire with their TTL (no KEYS scan)
-      try { await this.redisClient!.incr(`${this.keyPrefix}v:${encodeURIComponent(table)}`); }
+      // O(1): a new unique namespace; old entries become unreachable and expire with their TTL (no KEYS
+      // scan). Unique rather than incremented, so an evicted and recreated key never reuses one.
+      try { await this.redisClient!.set(`${this.keyPrefix}v:${encodeURIComponent(table)}`, CacheWrapper._fresh()); }
       catch { this.redisAvailable = false; }
     }
     if (this.tableCaches[table]) this.tableCaches[table].clear();
