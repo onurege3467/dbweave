@@ -2,7 +2,8 @@
 
 ## 1.2.0: row-level cache invalidation
 
-- A write no longer clears its table's whole cache: only the cached queries whose `where` can match a written row are dropped (see Caching and Hooks). Writes may run one extra read of the affected rows (up to 500) when the table has cached queries.
+- A write no longer clears its table's whole cache: only the cached queries it can change are dropped (see Caching and Hooks). When the table has cached queries, `update`/`delete`/`set`/`increment` read the affected rows first (up to 500), and `insert` reads the new row back by id. `bulkInsert` still clears the table.
+- The Redis cache uses a new key namespace (`v2`); 1.1 entries are never read and expire by their TTL. The cache needs `EVAL` (Lua) on the Redis server.
 
 1.1 is a drop-in upgrade. Behavior changes are listed so nothing surprises you.
 

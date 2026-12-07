@@ -43,39 +43,66 @@ export function stableKey(v: any, ctx: KeyCtx | boolean = 'where'): string {
 const plainRow = (where: Record<string, any> | null): Record<string, any> =>
   Object.fromEntries(Object.keys(where ?? {}).filter(k => plainEq(where, k) !== undefined).map(k => [k, where![k]]));
 
-/** A memory cache entry: the value and the description of its where (see `describe`). */
+/** A memory cache entry: the value and its description (see `describe`). */
 interface Entry { v: any; w: string }
 
 /** Rows a write may read to find the cached queries it affects; past this the table is cleared. */
 const MAX_ROWS = 500;
 /** Entries listed per table version in Redis before a full clear starts a fresh list. */
 const MAX_INDEX = 10000;
+/** Seconds a crashed writer's "write in progress" mark blocks cache fills. */
+const WRITE_MARK_TTL = 60;
 
-/** Lower-cased, end-trimmed strings: MySQL's default collation ignores case and trailing spaces. */
-const fold = (v: any): any => typeof v === 'string' ? v.toLowerCase().trimEnd()
-  : Array.isArray(v) ? v.map(fold) : isMap(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fold(x)])) : v;
+/**
+ * Text as loosely as the common SQL collations compare it: case-, accent- and trailing-space-
+ * insensitive. The text 'null' also counts as null (SQLite reads it back as JSON null).
+ */
+const fold = (v: any): any => {
+  if (typeof v === 'string') { const t = v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trimEnd(); return t === 'null' ? null : t; }
+  // any record, not only plain ones: adapters may return rows with other prototypes
+  return Array.isArray(v) ? v.map(fold) : v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v)
+    ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fold(x)])) : v;
+};
 
-/** True when the where orders text ($gt/$lt on strings): collations sort differently, so never trust a local check. */
-const textRange = (w: any): boolean => Array.isArray(w) ? w.some(textRange) : isMap(w) && Object.entries(w).some(([k, v]) =>
-  k.startsWith('$') && ['$gt', '$gte', '$lt', '$lte'].includes(k) ? typeof v === 'string' || v instanceof Date : textRange(v));
+/**
+ * True for a where the local matcher cannot judge as the database would, so its entry is dropped
+ * on every write: Dates (also matched as legacy text), dotted paths (nested fields in MongoDB), and
+ * ordering on text (collations sort differently).
+ */
+const opaque = (w: any): boolean => w instanceof Date || (Array.isArray(w) ? w.some(opaque) : isMap(w) && Object.entries(w).some(([k, v]) =>
+  k.includes('.') || (['$gt', '$gte', '$lt', '$lte'].includes(k) && typeof v === 'string') || opaque(v)));
 
-/** How a cached query is recorded for invalidation: its where as JSON, or '*' when it is always dropped. */
-function describe(where: Record<string, any> | null): string {
-  try { return textRange(where) ? '*' : JSON.stringify(where ?? {}); } catch { return '*'; } // bigint and the like
+/** How a cached query is recorded: its where and the ids of the rows it returned, or '*' (always dropped). */
+function describe(where: Record<string, any> | null, value: any): string {
+  try {
+    if (opaque(where)) return '*';
+    const ids = (Array.isArray(value) ? value : value ? [value] : []).map((r: any) => r?._id).filter((x: any) => x != null).map(String);
+    return JSON.stringify({ w: where ?? {}, ids });
+  } catch { return '*'; } // bigint and the like
 }
 
 /**
- * Whether a write of these rows can change the cached result of a query described by `w`. It errs
- * towards yes: the dbweave matcher either as is or with folded text (case/space-insensitive
- * collations), and anything it cannot read is a hit. `insert`: rows have no `_id` yet.
+ * Whether writing these rows (each before and after the write) can change a cached result: a row
+ * it returned changed, or a row may now match its where (dbweave's matcher as is, or on folded
+ * text). Errs towards yes; anything it cannot read is a hit.
  */
-function hits(w: string, rows: any[], insert: boolean): boolean {
-  if (w === '*' || (insert && w.includes('"_id"'))) return true;
+function hits(d: string, rows: any[]): boolean {
+  if (d === '*') return true;
   try {
-    const where = JSON.parse(w), m = matcher(where), f = matcher(fold(where));
-    return rows.some(r => m(r) || f(fold(r)));
+    const { w, ids } = JSON.parse(d), m = matcher(w), f = matcher(fold(w));
+    return rows.some(r => (r?._id != null && ids.includes(String(r._id))) || m(r) || f(fold(r)));
   } catch { return true; }
 }
+
+/** Stores an entry only if no write of the table is running or finished since the read began. */
+const STORE = `
+local a = tonumber(redis.call('get', KEYS[3]) or '0')
+local s = redis.call('get', KEYS[4]) or ''
+if a > 0 or s ~= ARGV[3] then return -1 end
+redis.call('setex', KEYS[1], ARGV[1], ARGV[2])
+redis.call('hset', KEYS[2], KEYS[1], ARGV[4])
+redis.call('expire', KEYS[2], ARGV[1])
+return redis.call('hlen', KEYS[2])`;
 
 export class CacheWrapper extends IDatabase {
   public db: IDatabase;
@@ -86,8 +113,8 @@ export class CacheWrapper extends IDatabase {
   private ttl: number = 300;
   private keyPrefix: string = 'db_cache:';
   private cache: LRUCache<string, any> | null = null;
-  /** Bumped on every clear: a read that started before one must not cache its (maybe stale) result. */
-  private epoch = 0;
+  /** Per table, bumped by every write and clear: a fill whose read overlapped one is not stored. */
+  private epochs = new Map<string, number>();
 
   constructor(databaseInstance: IDatabase, options: any = {}) {
     super();
@@ -160,40 +187,50 @@ export class CacheWrapper extends IDatabase {
     return this.tableCaches[table];
   }
 
+  /** Redis key names of a table: namespace version, entry index, running writes, finished-write stamp. */
+  private _names(table: string, ver = '') {
+    const t = encodeURIComponent(table), p = this.keyPrefix;
+    // 'v2': 1.1 entries had no index and must never be read again
+    return { t, ver: `${p}v2:${t}`, index: `${p}q:${t}:${ver}`, active: `${p}a:${t}`, stamp: `${p}w:${t}` };
+  }
+
   /**
    * `table:version:kind:where[:options]`. See stableKey for which keys are sorted; options keep
-   * their order (orderBy priority). Table names are encoded (no raw ':'). `index` is the Redis hash
-   * that lists this version's entries with their where, for row-level invalidation.
+   * their order (orderBy priority). Table names are encoded (no raw ':'). `stamp`: the table's write
+   * state when the read began; a fill is stored only if it is unchanged.
    */
-  private async _key(table: string, kind: 'all' | 'one', where: Record<string, any> | null, options?: SelectOptions): Promise<{ key: string; index: string }> {
-    const t = encodeURIComponent(table);
-    const ver = this._usesRedis() ? await this._version(t) : '0';
-    const key = `${t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options, 'lit') : ''}`;
-    return this._usesRedis() ? { key: `${this.keyPrefix}${key}`, index: `${this.keyPrefix}q:${t}:${ver}` } : { key, index: '' };
+  private async _key(table: string, kind: 'all' | 'one', where: Record<string, any> | null, options?: SelectOptions) {
+    const n = this._names(table);
+    let ver = '0', stamp = String(this.epochs.get(table) ?? 0);
+    if (this._usesRedis()) ({ ver, stamp } = await this._ns(table));
+    const key = `${n.t}:${ver}:${kind}:${stableKey(where ?? {})}${options ? ':' + stableKey(options, 'lit') : ''}`;
+    return this._usesRedis() ? { key: `${this.keyPrefix}${key}`, index: this._names(table, ver).index, stamp } : { key, index: '', stamp };
   }
 
   private static _fresh(): string { return `${Date.now().toString(36)}.${process.pid}.${Math.random().toString(36).slice(2)}`; }
 
   private _usesRedis(): boolean { return this.cacheType === 'redis' && this.redisAvailable && !!this.redisClient; }
 
-  /** The table's namespace version in Redis; a full clear bumps it, so no key scan is needed. */
-  private async _version(t: string): Promise<string> {
-    const k = `${this.keyPrefix}v:${t}`;
+  /** The table's namespace version (a full clear replaces it; no key scan) and finished-write stamp. */
+  private async _ns(table: string): Promise<{ ver: string; stamp: string }> {
+    const n = this._names(table);
     try {
-      const v = await this.redisClient!.get(k);
-      if (v !== null) return v;
-      // missing (first use, or evicted under memory pressure): a new unique namespace, so entries
-      // cached under an earlier version are never read again
-      await this.redisClient!.set(k, CacheWrapper._fresh(), { NX: true });
-      return (await this.redisClient!.get(k)) ?? '0';
-    } catch { this.redisAvailable = false; return 'mem'; }
+      let [ver, stamp] = await this.redisClient!.mGet([n.ver, n.stamp]);
+      if (ver === null) {
+        // missing (first use, or evicted): a new unique namespace, so earlier entries are never read again
+        await this.redisClient!.set(n.ver, CacheWrapper._fresh(), { NX: true });
+        ver = (await this.redisClient!.get(n.ver)) ?? '0';
+      }
+      return { ver, stamp: stamp ?? '' };
+    } catch { this.redisAvailable = false; return { ver: 'mem', stamp: String(this.epochs.get(table) ?? 0) }; }
   }
 
-  private async _getCacheValue(cache: any, key: string, table: string): Promise<any> {
+  private async _getCacheValue(cache: any, key: string, index: string): Promise<any> {
     if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
       try {
-        const value = await cache.get(key);
-        if (value) {
+        // an entry missing from the index (evicted on its own) can no longer be invalidated: a miss
+        const [value, listed] = await this.redisClient.multi().get(key).hExists(index, key).exec() as any[];
+        if (value && listed) {
           telemetry.recordCacheHit();
           return JSON.parse(value);
         }
@@ -211,50 +248,73 @@ export class CacheWrapper extends IDatabase {
     return null;
   }
 
-  private async _setCacheValue(cache: any, key: string, index: string, value: any, table: string, where: Record<string, any> | null): Promise<void> {
-    if (!(cache instanceof LRUCache) && !this._usesRedis()) return; // Redis went away mid-read: skip
-    const w = describe(where);
-    if (this.cacheType === 'redis' && this.redisAvailable && this.redisClient) {
-      try {
-        const ttl = Math.floor(this.ttl);
-        const [, , , size] = await this.redisClient.multi()
-          .setEx(key, ttl, JSON.stringify(value)).hSet(index, key, w).expire(index, ttl).hLen(index).exec() as any[];
-        // the index keeps fields of expired entries until a write drops them: cap it with a full clear
-        if (Number(size) > MAX_INDEX) await this._clearCache(table);
-      } catch {
-        this.redisAvailable = false;
-        this._getCache(table).set(key, { v: value, w });
-      }
-    } else {
-      cache.set(key, { v: value, w });
+  /** Stores a fill, unless a write of the table ran or is running since the read began (`stamp`). */
+  private async _setCacheValue(cache: any, k: { key: string; index: string; stamp: string }, value: any, table: string, where: Record<string, any> | null): Promise<void> {
+    const d = describe(where, value);
+    if (cache instanceof LRUCache) {
+      if ((this.writing.get(table) ?? 0) === 0 && k.stamp === String(this.epochs.get(table) ?? 0)) cache.set(k.key, { v: value, w: d });
+      return;
+    }
+    if (!this._usesRedis()) return; // Redis went away mid-read: skip
+    const n = this._names(table);
+    try {
+      const size = Number(await this.redisClient!.eval(STORE, {
+        keys: [k.key, k.index, n.active, n.stamp],
+        arguments: [String(Math.floor(this.ttl)), JSON.stringify(value), k.stamp, d],
+      }));
+      // the index keeps fields of expired entries until a write drops them: cap it with a full clear
+      if (size > MAX_INDEX) await this._clearCache(table);
+    } catch {
+      this.redisAvailable = false;
     }
   }
 
   /** Drops every cached query of the table (a new Redis namespace; O(1), no key scan). */
   private async _clearCache(table: string): Promise<void> {
-    this.epoch++;
-    if (this._usesRedis()) {
+    this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
+    if (this.redisClient && this.cacheType === 'redis') {
+      // attempted even after a failed command: other processes must stop reading this namespace.
       // Unique rather than incremented, so an evicted and recreated key never reuses one.
-      try { await this.redisClient!.set(`${this.keyPrefix}v:${encodeURIComponent(table)}`, CacheWrapper._fresh()); }
+      try { await this.redisClient.set(this._names(table).ver, CacheWrapper._fresh()); }
       catch { this.redisAvailable = false; }
     }
     if (this.tableCaches[table]) this.tableCaches[table].clear();
   }
 
+  /** Writes running per table in this process; no fill is stored while one runs. */
+  private writing = new Map<string, number>();
+
+  /** Marks a write as running: here, and for every process sharing the Redis cache. */
+  private async _begin(table: string): Promise<void> {
+    this.writing.set(table, (this.writing.get(table) ?? 0) + 1);
+    this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
+    if (this._usesRedis()) {
+      const n = this._names(table);
+      try { await this.redisClient!.multi().incr(n.active).expire(n.active, WRITE_MARK_TTL).exec(); } catch { this.redisAvailable = false; }
+    }
+  }
+
+  /** Ends a write: fills that overlapped it are refused (the stamp changes). */
+  private async _end(table: string): Promise<void> {
+    this.writing.set(table, Math.max(0, (this.writing.get(table) ?? 1) - 1));
+    this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
+    if (this.redisClient && this.cacheType === 'redis') {
+      const n = this._names(table);
+      try { await this.redisClient.multi().decr(n.active).incr(n.stamp).exec(); } catch { this.redisAvailable = false; }
+    }
+  }
+
   /** True when the table has cached queries (else a write needs no affected-row read). */
   private async _hasEntries(table: string): Promise<boolean> {
     if (this._usesRedis()) {
-      try {
-        const t = encodeURIComponent(table);
-        return (await this.redisClient!.hLen(`${this.keyPrefix}q:${t}:${await this._version(t)}`)) > 0;
-      } catch { return true; }
+      try { return (await this.redisClient!.hLen(this._names(table, (await this._ns(table)).ver).index)) > 0; } catch { return true; }
     }
     return (this.tableCaches[table]?.size ?? 0) > 0;
   }
 
   /**
-   * The rows a write with this `where` touches, read before it runs; null when there are too many
-   * (or the read fails), and the whole table is cleared instead.
+   * The rows a write with this `where` touches, read before it runs; null when there are more than
+   * MAX_ROWS (or the read fails), and the whole table is cleared instead.
    */
   private async _affected(table: string, where: Record<string, any> | null): Promise<any[] | null> {
     if (!(await this._hasEntries(table))) return [];
@@ -264,25 +324,20 @@ export class CacheWrapper extends IDatabase {
     } catch { return null; }
   }
 
-  /**
-   * Drops only the cached queries whose where can match one of `rows` (each written row, before
-   * and after the write); null clears the table. `insert`: the rows have no `_id` yet.
-   */
-  private async _invalidate(table: string, rows: any[] | null, insert = false): Promise<void> {
-    this.epoch++; // reads that overlapped the write never cache their result
-    if (rows === null || rows.length > MAX_ROWS) return this._clearCache(table);
+  /** Drops only the cached queries one of `rows` can affect (see `hits`); null clears the table. */
+  private async _invalidate(table: string, rows: any[] | null): Promise<void> {
+    if (rows === null) return this._clearCache(table);
     if (!rows.length) return;
     if (this._usesRedis()) {
       try {
-        const t = encodeURIComponent(table);
-        const index = `${this.keyPrefix}q:${t}:${await this._version(t)}`;
+        const index = this._names(table, (await this._ns(table)).ver).index;
         const all = await this.redisClient!.hGetAll(index);
-        const drop = Object.keys(all).filter(k => hits(all[k], rows, insert));
+        const drop = Object.keys(all).filter(k => hits(all[k], rows));
         if (drop.length) await this.redisClient!.multi().del(drop).hDel(index, drop).exec();
-      } catch { this.redisAvailable = false; await this._clearCache(table); }
+      } catch { await this._clearCache(table); this.redisAvailable = false; }
     }
     const cache = this.tableCaches[table];
-    if (cache) for (const [k, e] of [...cache.entries()]) if (hits((e as Entry).w, rows, insert)) cache.delete(k);
+    if (cache) for (const [k, e] of [...cache.entries()]) if (hits((e as Entry).w, rows)) cache.delete(k);
   }
 
   /** Runs on the wrapped adapter (reads inside bypass the cache); tables written to are cleared after commit. */
@@ -308,29 +363,29 @@ export class CacheWrapper extends IDatabase {
 
   async select<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T[]> {
     const cache = this._getCache(table);
-    const { key, index } = await this._key(table, 'all', where, options);
-    let data = await this._getCacheValue(cache, key, table);
+    const k = await this._key(table, 'all', where, options);
+    let data = await this._getCacheValue(cache, k.key, k.index);
     if (data !== null && data !== undefined) return data;
 
-    const start = Date.now(), epoch = this.epoch;
+    const start = Date.now();
     data = await this.db.select(table, where, options);
     (this.db as any).recordMetric?.('select', table, Date.now() - start);
 
-    if (data !== null && data !== undefined && epoch === this.epoch) await this._setCacheValue(cache, key, index, data, table, where);
+    if (data !== null && data !== undefined) await this._setCacheValue(cache, k, data, table, where);
     return data;
   }
 
   async selectOne<T = any>(table: string, where: Record<string, any> | null = null, options?: SelectOptions): Promise<T | null> {
     const cache = this._getCache(table);
-    const { key, index } = await this._key(table, 'one', where, options);
-    let data = await this._getCacheValue(cache, key, table);
+    const k = await this._key(table, 'one', where, options);
+    let data = await this._getCacheValue(cache, k.key, k.index);
     if (data !== null && data !== undefined) return data;
 
-    const start = Date.now(), epoch = this.epoch;
+    const start = Date.now();
     data = await this.db.selectOne(table, where, options);
     (this.db as any).recordMetric?.('selectOne', table, Date.now() - start);
 
-    if (data !== null && data !== undefined && epoch === this.epoch) await this._setCacheValue(cache, key, index, data, table, where);
+    if (data !== null && data !== undefined) await this._setCacheValue(cache, k, data, table, where);
     return data;
   }
   async count(table: string, where: Record<string, any> | null = null): Promise<number> {
@@ -338,29 +393,47 @@ export class CacheWrapper extends IDatabase {
   }
 
   /**
-   * Runs a write, then drops the cached queries it can affect: `rows` turns the affected rows read
-   * before it (null: unknown) into every row version it writes. Also when the call rejects: a
-   * throwing after* hook runs after the write is saved.
+   * Runs a write and drops the cached queries it can change. `rows` turns the rows it touched (read
+   * before it; null: unknown) and its result into every row version it wrote; null clears the
+   * table. Also when the call rejects: a throwing after* hook runs after the write is saved.
    */
   private async _write<R>(table: string, op: string, where: Record<string, any> | null, run: () => Promise<R>,
-    rows: (old: any[] | null) => any[] | null, insert = false): Promise<R> {
-    // the where's own plain values count as a written row: entries for rows another client already
-    // changed (so this write matches none) are dropped too
-    this.epoch++;
-    const old = where === null ? [] : await this._affected(table, where);
+    rows: (old: any[] | null, result: R | undefined) => Promise<any[] | null> | any[] | null): Promise<R> {
+    await this._begin(table);
+    let result: R | undefined;
     try {
-      const start = Date.now();
-      const result = await run();
-      (this.db as any).recordMetric?.(op, table, Date.now() - start);
-      return result;
+      const before = where && stableKey(where);
+      const old = where === null ? [] : await this._affected(table, where);
+      try {
+        const start = Date.now();
+        result = await run();
+        (this.db as any).recordMetric?.(op, table, Date.now() - start);
+        return result;
+      } finally {
+        let r: any[] | null = null;
+        try { r = await rows(old, result); } catch { r = null; }
+        if (where) {
+          // a before* hook that rewrote the where in place wrote other rows than the ones read
+          if (stableKey(where) !== before) r = null;
+          // rows another client already changed match nothing now: the where's plain values cover
+          // entries for them, operators cannot, so such a write clears the table
+          else if (r && old && !old.length && Object.keys(where).some(f => where[f] !== undefined && plainEq(where, f) === undefined)) r = null;
+          else if (r) r = [...r, plainRow(where)];
+        }
+        await this._invalidate(table, r);
+      }
     } finally {
-      const r = rows(old);
-      await this._invalidate(table, r && where ? [...r, plainRow(where)] : r, insert);
+      await this._end(table);
     }
   }
 
   async insert(table: string, data: Record<string, any>): Promise<any> {
-    return this._write(table, 'insert', null, () => this.db.insert(table, data), () => [data], true);
+    // the row as stored (database defaults, before* hook changes), read back by its id
+    return this._write(table, 'insert', null, () => this.db.insert(table, data), async (_, id) => {
+      if (id === undefined || id === null) return null;
+      const row = await this.db.selectOne(table, { _id: id });
+      return row ? [row] : null;
+    });
   }
 
   async update(table: string, data: Record<string, any>, where: Record<string, any>): Promise<number> {
@@ -369,11 +442,13 @@ export class CacheWrapper extends IDatabase {
   }
 
   async set(table: string, data: Record<string, any>, where: Record<string, any>): Promise<any> {
-    // an upsert: the matching rows change, or a new row with the where's plain values is inserted
-    const created = { ...plainRow(where), ...data };
-    // insert: a created row has no _id yet (queries on _id are dropped; harmless for an update)
-    return this._write(table, 'set', where, () => this.db.set(table, data, where),
-      old => old && (old.length ? [...old, ...old.map(r => ({ ...r, ...data }))] : [created]), true);
+    // an upsert: the matching rows change, or a row is inserted; that one is read back as stored
+    return this._write(table, 'set', where, () => this.db.set(table, data, where), async old => {
+      if (!old) return null;
+      if (old.length) return [...old, ...old.map(r => ({ ...r, ...data }))];
+      const now = await this.db.select(table, where, { limit: MAX_ROWS + 1 });
+      return now.length && now.length <= MAX_ROWS ? now : null;
+    });
   }
 
   async delete(table: string, where: Record<string, any>): Promise<number> {
@@ -381,7 +456,8 @@ export class CacheWrapper extends IDatabase {
   }
 
   async bulkInsert(table: string, dataArray: Record<string, any>[]): Promise<number> {
-    return this._write(table, 'bulkInsert', null, () => this.db.bulkInsert(table, dataArray), () => dataArray, true);
+    // the stored rows (ids, defaults) are not returned: the table is cleared
+    return this._write(table, 'bulkInsert', null, () => this.db.bulkInsert(table, dataArray), () => null);
   }
 
   async increment(table: string, increments: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
@@ -393,11 +469,9 @@ export class CacheWrapper extends IDatabase {
   }
 
   async decrement(table: string, decrements: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
-    const incs: Record<string, number> = {};
-    for (const [f, v] of Object.entries(decrements)) incs[f] = -Number(v);
     return this._write(table, 'decrement', where, () => this.db.decrement(table, decrements, where), old => old && [...old, ...old.map(r => {
       const n = { ...r };
-      for (const [f, v] of Object.entries(incs)) n[f] = (Number(n[f]) || 0) + v;
+      for (const [f, v] of Object.entries(decrements)) n[f] = (Number(n[f]) || 0) - Number(v);
       return n;
     })]);
   }

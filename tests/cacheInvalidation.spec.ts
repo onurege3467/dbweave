@@ -18,7 +18,8 @@ function open(cache: any): { db: IDatabase; reads: () => number } {
   let n = 0;
   for (const m of ['select', 'selectOne']) {
     const orig = db.db[m].bind(db.db);
-    db.db[m] = (...a: any[]) => { if (!(a[2] && a[2].limit === 501)) n++; return orig(...a); }; // not the write's own affected-row read
+    // not the write's own reads: the affected rows (limit 501) and an insert's read-back by _id
+    db.db[m] = (...a: any[]) => { if (!(a[2]?.limit === 501 || (a[1] && Object.keys(a[1]).join() === '_id'))) n++; return orig(...a); };
   }
   return { db, reads: () => n };
 }
@@ -104,6 +105,71 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
     expect(await db.selectOne('users', { userID: 1 })).toBeNull();
   });
 
+  // --- review regressions: each case errs towards dropping ---
+
+  test('accent, case and trailing-space variants of a text value are dropped together', async () => {
+    expect(await db.select('users', { name: 'cafe' })).toEqual([]);
+    const n = reads();
+    await db.insert('users', { userID: 9, name: 'Café ' });
+    await db.select('users', { name: 'cafe' });
+    expect(reads()).toBe(n + 1); // re-read, not served from the cache
+  });
+
+  test('Date and dotted-path wheres are dropped on every write', async () => {
+    await db.select('users', { at: new Date('2026-01-01T00:00:00Z') });
+    await db.select('users', { 'profile.role': 'admin' });
+    const n = reads();
+    await db.update('users', { name: 'x' }, { userID: 3 });
+    await db.select('users', { at: new Date('2026-01-01T00:00:00Z') });
+    await db.select('users', { 'profile.role': 'admin' });
+    expect(reads()).toBe(n + 2);
+  });
+
+  test('a row a query returned is dropped with it even when its where no longer reads the same (text "null")', async () => {
+    await db.insert('users', { userID: 7, name: 'null' });
+    expect(await db.select('users', { name: 'null' })).toHaveLength(1);
+    const n = reads();
+    await db.increment('users', { score: 1 }, { userID: 7 });
+    expect((await db.select('users', { name: 'null' }))[0].score).toBe(1);
+    expect(reads()).toBe(n + 1);
+  });
+
+  test('the row limit counts affected rows, not row versions', async () => {
+    await db.bulkInsert('many', Array.from({ length: 300 }, (_, i) => ({ i, g: i < 250 ? 1 : 2 })));
+    expect(await db.select('many', { tag: 'zz' })).toEqual([]);
+    const n = reads();
+    await db.update('many', { x: 1 }, { g: 1 }); // 250 rows: 501 row versions with the where itself
+    await db.select('many', { tag: 'zz' });
+    expect(reads()).toBe(n); // the unrelated entry survived
+  });
+
+  test('a fill whose read overlaps a write is not stored', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    db.on('beforeUpdate', async () => { await gate; });
+    const w = db.update('users', { name: 'z' }, { userID: 1 });
+    await new Promise(r => setTimeout(r, 50));
+    expect(await db.select('users', { name: 'z' })).toEqual([]); // read during the write
+    release(); await w;
+    expect(await db.select('users', { name: 'z' })).toHaveLength(1);
+  });
+
+  test('an unmatched write with operators clears the table (rows changed behind the cache)', async () => {
+    await db.selectOne('users', { userID: 1 });
+    await (db as any).db.delete('users', { userID: 1 });
+    await db.delete('users', { userID: { $in: [1] } });
+    expect(await db.selectOne('users', { userID: 1 })).toBeNull();
+  });
+
+  test('inserted rows are matched as stored (a before hook adds a field), also through set', async () => {
+    db.on('beforeInsert', async (_t: string, row: any) => { row.status = 'active'; });
+    expect(await db.select('users', { status: 'active' })).toEqual([]);
+    await db.insert('users', { userID: 10 });
+    expect(await db.select('users', { status: 'active' })).toHaveLength(1);
+    await db.set('users', { name: 'n' }, { userID: 11 });
+    expect(await db.select('users', { status: 'active' })).toHaveLength(2);
+  });
+
   test('transactions still clear the whole table', async () => {
     await warm();
     await db.transaction(async tx => { await tx.update('users', { name: 'T' }, { userID: 1 }); });
@@ -135,5 +201,54 @@ describe.each(kinds)('row-level invalidation (%s)', (_kind, cache) => {
     expect(left).toHaveLength(1);
     expect(left[0]).toContain('"userID":2'); // the other entry survived
     await b.close(); await w.close();
+  });
+
+  test('a fill that started before another instance\'s write is refused', async () => {
+    // SQLite: both instances see each other's rows (JSON keeps a copy per instance)
+    const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cy${Date.now()}:` };
+    const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    await ready();
+    await a.insert('users', { userID: 1, name: 'a' });
+    let release!: () => void;
+    const gate = new Promise<void>(r => (release = r));
+    const orig = b.db.selectOne.bind(b.db);
+    b.db.selectOne = async (...x: any[]) => { const r = await orig(...x); await gate; return r; }; // B read the old row, then stalls
+    const stale = b.selectOne('users', { userID: 1 });
+    await new Promise(r => setTimeout(r, 50));
+    await a.update('users', { name: 'new' }, { userID: 1 });
+    release();
+    expect((await stale).name).toBe('a'); // B's own answer is from before the write
+    b.db.selectOne = orig;
+    expect((await b.selectOne('users', { userID: 1 })).name).toBe('new'); // but it was not stored
+    await a.close(); await b.close();
+  });
+
+  test('an entry missing from the index (1.1 format, or evicted) is never served', async () => {
+    const cache = { ...redisCache, keyPrefix: `cz${Date.now()}:` };
+    const { db: d, reads: r } = open(cache);
+    await ready();
+    await d.insert('users', { userID: 1 });
+    await d.selectOne('users', { userID: 1 });
+    const c = (d as any).redisClient;
+    for (const k of await c.keys(`${cache.keyPrefix}q:*`)) await c.del(k);
+    const n = r();
+    await d.selectOne('users', { userID: 1 });
+    expect(r()).toBe(n + 1);
+    await d.close();
+  });
+
+  test('a failed index read still moves every process to a new namespace', async () => {
+    const cache = { ...redisCache, keyPrefix: `cw${Date.now()}:` };
+    const d: any = createDatabase({ adapter: 'json', config: { path: tmp(), cache } } as any);
+    await ready();
+    await d.insert('users', { userID: 1 });
+    await d.selectOne('users', { userID: 1 });
+    const c = d.redisClient, vk = `${cache.keyPrefix}v2:users`, before = await c.get(vk);
+    const hGetAll = c.hGetAll; c.hGetAll = async () => { throw new Error('NOPERM'); };
+    await d.update('users', { name: 'x' }, { userID: 1 });
+    c.hGetAll = hGetAll;
+    expect(await c.get(vk)).not.toBe(before);
+    await d.close();
   });
 });
