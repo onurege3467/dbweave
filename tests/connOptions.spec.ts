@@ -177,6 +177,14 @@ describe('connection options', () => {
     new MongoDBDatabase({ url: 'mongodb://h/?tlsInsecure=true', ssl: true });
     const { uri, ...o } = calls.mongo[0];
     expect(new MongoClient(uri, o).options).toMatchObject({ tls: true, rejectUnauthorized: true, tlsInsecure: false });
+    // a URL tlsInsecure next to a granular flag in ssl is a conflict: a clear error naming both, not the driver's
+    expect(() => new MongoDBDatabase({ url: 'mongodb://h/?tlsInsecure=true', ssl: { tlsAllowInvalidHostnames: true } }))
+      .toThrow(/URL's tlsInsecure cannot be combined with ssl\.tlsAllowInvalidHostnames/);
+    // the suggested fix works with the real driver
+    calls.mongo = [];
+    new MongoDBDatabase({ url: 'mongodb://h', ssl: { tlsAllowInvalidHostnames: true } });
+    const r = calls.mongo[0];
+    expect(() => new MongoClient(r.uri, (({ uri: _u, ...x }) => x)(r))).not.toThrow();
   });
 
   test('redis adapter and cache: a URL is not mixed with host/port', async () => {

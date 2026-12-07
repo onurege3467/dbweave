@@ -14,6 +14,10 @@ export class MongoDBDatabase extends IDatabase {
     super();
     const uri = config.url || (config.uri ?? `mongodb://${config.host || 'localhost'}:${config.port || 27017}`);
 
+    const own = typeof config.ssl === 'object' ? Object.keys(config.ssl).filter(k => k === 'tlsAllowInvalidCertificates' || k === 'tlsAllowInvalidHostnames') : [];
+    if (own.length && /[?&]tlsInsecure=/i.test(uri)) {
+      throw new Error(`MongoDB: the URL's tlsInsecure cannot be combined with ssl.${own.join(' / ssl.')}; drop tlsInsecure from the URL or set ssl.tlsInsecure instead`);
+    }
     this.client = new MongoClient(uri, {
       serverSelectionTimeoutMS: 5000, // Fail fast if no server
       connectTimeoutMS: 5000,
