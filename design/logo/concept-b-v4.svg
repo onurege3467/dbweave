@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<rect x="36" y="53.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="113.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="36" y="173.0" width="184" height="30" rx="15.0" fill="#000"/>
+<rect x="53.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="113.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="173.0" y="36" width="30" height="184" rx="15.0" fill="#000"/>
+<rect x="53.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="53.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="52.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="44.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="83.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="53.0" width="32" height="30" fill="#000"/>
+<rect x="44.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="83.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="53.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="113.0" y="104.0" width="30" height="9" fill="#fff"/>
+<rect x="113.0" y="143.0" width="30" height="9" fill="#fff"/>
+<rect x="112.0" y="113.0" width="32" height="30" fill="#000"/>
+<rect x="164.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="203.0" y="113.0" width="9" height="30" fill="#fff"/>
+<rect x="173.0" y="112.0" width="30" height="32" fill="#000"/>
+<rect x="53.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="53.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="52.0" y="173.0" width="32" height="30" fill="#000"/>
+<rect x="104.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="143.0" y="173.0" width="9" height="30" fill="#fff"/>
+<rect x="113.0" y="172.0" width="30" height="32" fill="#000"/>
+<rect x="173.0" y="164.0" width="30" height="9" fill="#fff"/>
+<rect x="173.0" y="203.0" width="30" height="9" fill="#fff"/>
+<rect x="172.0" y="173.0" width="32" height="30" fill="#000"/>
+</svg>

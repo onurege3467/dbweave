@@ -1,27 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 64" width="300" height="64" role="img" aria-label="dbweave">
-  <title>dbweave</title>
-  <style>
-    .word { fill: #1C2024; font: 700 38px ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; letter-spacing: -0.5px; }
-    .db { fill: #4F46E5; }
-    @media (prefers-color-scheme: dark) { .word { fill: #EDEEF0; } .db { fill: #8B7CF6; } }
-  </style>
-  <defs>
-    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7C66F2"/>
-      <stop offset="1" stop-color="#4F46E5"/>
-    </linearGradient>
-    <linearGradient id="b" x1="0" y1="1" x2="1" y2="0">
-      <stop offset="0" stop-color="#14B8A6"/>
-      <stop offset="1" stop-color="#0EA5E9"/>
-    </linearGradient>
-  </defs>
-  <g fill="none" stroke-linecap="round" stroke-width="5">
-    <path d="M12 52 C 24 44, 40 44, 52 32" stroke="url(#b)"/>
-    <ellipse cx="32" cy="16" rx="20" ry="7" stroke="url(#a)"/>
-    <path d="M12 32 a20 7 0 0 0 40 0" stroke="url(#a)"/>
-    <path d="M12 48 a20 7 0 0 0 40 0" stroke="url(#a)"/>
-    <path d="M12 16 v32 M52 16 v32" stroke="url(#a)"/>
-    <path d="M12 32 C 24 22, 40 22, 52 12" stroke="url(#b)"/>
-  </g>
-  <text x="72" y="45" class="word"><tspan class="db">db</tspan>weave</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 256" role="img" aria-label="dbweave">
+<title>dbweave</title>
+<g><path d="M72 64 H184 V98 A56 9 0 0 1 72 98 Z" fill="#4F46E5"/>
+<path d="M72 76 A56 9 0 0 0 184 76" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 87 A56 9 0 0 0 184 87" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 108 H184 V142 A56 9 0 0 1 72 142 Z" fill="#14B8A6"/>
+<path d="M72 120 A56 9 0 0 0 184 120" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 131 A56 9 0 0 0 184 131" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 152 H184 V186 A56 9 0 0 1 72 186 Z" fill="#F59E0B"/>
+<path d="M72 164 A56 9 0 0 0 184 164" fill="none" stroke="#C97F06" stroke-width="3"/>
+<path d="M72 175 A56 9 0 0 0 184 175" fill="none" stroke="#C97F06" stroke-width="3"/>
+<rect x="52" y="38" width="152" height="24" rx="12" fill="#1C2024"/>
+<rect x="52" y="196" width="152" height="24" rx="12" fill="#1C2024"/>
+<path d="M184 177 C212 177 210 142 230 142" fill="none" stroke="#F59E0B" stroke-width="10" stroke-linecap="round"/></g>
+<g transform="translate(270 13.0) scale(0.92)">
+<circle cx="50.0" cy="150" r="38" fill="none" stroke="#4F46E5" stroke-width="24"/>
+<path d="M88.0 50 V200" fill="none" stroke="#4F46E5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M126.0 50 V200" fill="none" stroke="#4F46E5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="164.0" cy="150" r="38" fill="none" stroke="#4F46E5" stroke-width="24"/>
+<path d="M242.0 100 L268.0 200 L294.0 112 L320.0 200 L346.0 100" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M382.0 150 H458.0 A38 38 0 1 0 449.94 173.40" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="534.0" cy="150" r="38" fill="none" stroke="#1C2024" stroke-width="24"/>
+<path d="M572.0 100 V200" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M608.0 100 L638.0 200 L668.0 100" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M704.0 150 H780.0 A38 38 0 1 0 771.94 173.40" fill="none" stroke="#1C2024" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
 </svg>

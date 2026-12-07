@@ -1,0 +1,15 @@
+<svg fill="#ffffff" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="dbweave"><title>dbweave</title>
+
+<path d="M72 64 H184 V98 A56 9 0 0 1 72 98 Z" fill="#ffffff"/>
+<path d="M72 76 A56 9 0 0 0 184 76" fill="none" stroke="#ffffff" stroke-width="3"/>
+<path d="M72 87 A56 9 0 0 0 184 87" fill="none" stroke="#ffffff" stroke-width="3"/>
+<path d="M72 108 H184 V142 A56 9 0 0 1 72 142 Z" fill="#ffffff"/>
+<path d="M72 120 A56 9 0 0 0 184 120" fill="none" stroke="#ffffff" stroke-width="3"/>
+<path d="M72 131 A56 9 0 0 0 184 131" fill="none" stroke="#ffffff" stroke-width="3"/>
+<path d="M72 152 H184 V186 A56 9 0 0 1 72 186 Z" fill="#ffffff"/>
+<path d="M72 164 A56 9 0 0 0 184 164" fill="none" stroke="#ffffff" stroke-width="3"/>
+<path d="M72 175 A56 9 0 0 0 184 175" fill="none" stroke="#ffffff" stroke-width="3"/>
+<rect x="52" y="38" width="152" height="24" rx="12" fill="#ffffff"/>
+<rect x="52" y="196" width="152" height="24" rx="12" fill="#ffffff"/>
+<path d="M184 177 C212 177 210 142 230 142" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+</svg>

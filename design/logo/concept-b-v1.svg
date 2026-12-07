@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<line x1="40" y1="64" x2="216" y2="64" stroke="#000" stroke-width="40"/>
+<line x1="40" y1="128" x2="216" y2="128" stroke="#000" stroke-width="40"/>
+<line x1="40" y1="192" x2="216" y2="192" stroke="#000" stroke-width="40"/>
+<line x1="64" y1="40" x2="64" y2="216" stroke="#000" stroke-width="40"/>
+<line x1="128" y1="40" x2="128" y2="216" stroke="#000" stroke-width="40"/>
+<line x1="192" y1="40" x2="192" y2="216" stroke="#000" stroke-width="40"/>
+<rect x="44.0" y="36.0" width="40" height="56" fill="#fff"/>
+<rect x="43.5" y="44.0" width="41" height="40" fill="#000"/>
+<rect x="100.0" y="44.0" width="56" height="40" fill="#fff"/>
+<rect x="108.0" y="43.5" width="40" height="41" fill="#000"/>
+<rect x="172.0" y="36.0" width="40" height="56" fill="#fff"/>
+<rect x="171.5" y="44.0" width="41" height="40" fill="#000"/>
+<rect x="36.0" y="108.0" width="56" height="40" fill="#fff"/>
+<rect x="44.0" y="107.5" width="40" height="41" fill="#000"/>
+<rect x="108.0" y="100.0" width="40" height="56" fill="#fff"/>
+<rect x="107.5" y="108.0" width="41" height="40" fill="#000"/>
+<rect x="164.0" y="108.0" width="56" height="40" fill="#fff"/>
+<rect x="172.0" y="107.5" width="40" height="41" fill="#000"/>
+<rect x="44.0" y="164.0" width="40" height="56" fill="#fff"/>
+<rect x="43.5" y="172.0" width="41" height="40" fill="#000"/>
+<rect x="100.0" y="172.0" width="56" height="40" fill="#fff"/>
+<rect x="108.0" y="171.5" width="40" height="41" fill="#000"/>
+<rect x="172.0" y="164.0" width="40" height="56" fill="#fff"/>
+<rect x="171.5" y="172.0" width="41" height="40" fill="#000"/>
+</svg>

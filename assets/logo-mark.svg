@@ -1,25 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="dbweave">
-  <title>dbweave</title>
-  <defs>
-    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7C66F2"/>
-      <stop offset="1" stop-color="#4F46E5"/>
-    </linearGradient>
-    <linearGradient id="b" x1="0" y1="1" x2="1" y2="0">
-      <stop offset="0" stop-color="#14B8A6"/>
-      <stop offset="1" stop-color="#0EA5E9"/>
-    </linearGradient>
-  </defs>
-  <!-- three storage layers, woven together by two strands -->
-  <g fill="none" stroke-linecap="round" stroke-width="5">
-    <!-- strand B, behind -->
-    <path d="M12 52 C 24 44, 40 44, 52 32" stroke="url(#b)"/>
-    <!-- layers -->
-    <ellipse cx="32" cy="16" rx="20" ry="7" stroke="url(#a)"/>
-    <path d="M12 32 a20 7 0 0 0 40 0" stroke="url(#a)"/>
-    <path d="M12 48 a20 7 0 0 0 40 0" stroke="url(#a)"/>
-    <path d="M12 16 v32 M52 16 v32" stroke="url(#a)"/>
-    <!-- strand A, in front -->
-    <path d="M12 32 C 24 22, 40 22, 52 12" stroke="url(#b)"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="dbweave">
+<title>dbweave</title>
+<path d="M72 64 H184 V98 A56 9 0 0 1 72 98 Z" fill="#4F46E5"/>
+<path d="M72 76 A56 9 0 0 0 184 76" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 87 A56 9 0 0 0 184 87" fill="none" stroke="#3B33C4" stroke-width="3"/>
+<path d="M72 108 H184 V142 A56 9 0 0 1 72 142 Z" fill="#14B8A6"/>
+<path d="M72 120 A56 9 0 0 0 184 120" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 131 A56 9 0 0 0 184 131" fill="none" stroke="#0E9384" stroke-width="3"/>
+<path d="M72 152 H184 V186 A56 9 0 0 1 72 186 Z" fill="#F59E0B"/>
+<path d="M72 164 A56 9 0 0 0 184 164" fill="none" stroke="#C97F06" stroke-width="3"/>
+<path d="M72 175 A56 9 0 0 0 184 175" fill="none" stroke="#C97F06" stroke-width="3"/>
+<rect x="52" y="38" width="152" height="24" rx="12" fill="#1C2024"/>
+<rect x="52" y="196" width="152" height="24" rx="12" fill="#1C2024"/>
+<path d="M184 177 C212 177 210 142 230 142" fill="none" stroke="#F59E0B" stroke-width="10" stroke-linecap="round"/>
 </svg>

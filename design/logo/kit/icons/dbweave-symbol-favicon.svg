@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>dbweave</title><g transform="translate(-62.35 -46.15) scale(1.35)">
+
+<path d="M72 64 H184 V98 A56 9 0 0 1 72 98 Z" fill="#4F46E5"/>
+<path d="M72 108 H184 V142 A56 9 0 0 1 72 142 Z" fill="#14B8A6"/>
+<path d="M72 152 H184 V186 A56 9 0 0 1 72 186 Z" fill="#F59E0B"/>
+<rect x="52" y="38" width="152" height="24" rx="12" fill="#1C2024"/>
+<rect x="52" y="196" width="152" height="24" rx="12" fill="#1C2024"/>
+<path d="M184 177 C212 177 210 142 230 142" fill="none" stroke="#F59E0B" stroke-width="14" stroke-linecap="round"/>
+</g></svg>
