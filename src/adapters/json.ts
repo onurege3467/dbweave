@@ -330,8 +330,9 @@ export class JsonDatabase extends IDatabase {
   }
 
   async close(): Promise<void> {
-    process.off('exit', this._onExit);
     await this._saveNow();
+    // a failed save stays dirty: keep the exit-time retry until it succeeds
+    if (!this.isDirty) process.off('exit', this._onExit);
   }
 }
 

@@ -1,8 +1,8 @@
+import { ZPackAdapter } from '../../adapters/zpack';
 import { Command } from 'commander';
 import { color as chalk } from '../utils/term';
 import { status as ora } from '../utils/term';
 import fs from 'fs';
-import { getDatabase } from '../utils/config';
 import { formatBytes } from '../utils/config';
 
 export const zpackCommand = new Command().name('zpack');
@@ -16,8 +16,10 @@ zpackCommand
     const startSize = fs.existsSync(file) ? fs.statSync(file).size : 0;
 
     try {
-      const db = await getDatabase('dbweave.config.json');
-      await (db as any).vacuum();
+      if (!fs.existsSync(file)) throw new Error(`${file} does not exist`);
+      // the file given on the command line, not the one in dbweave.config.json
+      const db = new ZPackAdapter({ path: file });
+      await db.vacuum();
       await db.close();
 
       const endSize = fs.statSync(file).size;

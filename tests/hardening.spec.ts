@@ -255,7 +255,10 @@ describe('ZPackDatabase (format v2)', () => {
     const f = tmp('zpack'); let z = new ZPackDatabase(f); await z.open();
     const ids = await z.insertBatch([{ a: 1 }, { a: 2 }, { a: 3 }]);
     await z.close();
-    z = new ZPackDatabase(f); await z.open();
+    z = new ZPackDatabase(f);
+    const scan = jest.spyOn(z as any, '_scanV2');
+    await z.open();
+    expect(scan).not.toHaveBeenCalled();
     expect(z.keys().sort()).toEqual(ids);
     expect(await z.get(ids[2])).toEqual({ a: 3 });
     await z.close();
@@ -281,8 +284,11 @@ describe('ZPackDatabase (format v2)', () => {
 
   test('a failed write does not jam the queue', async () => {
     const z = new ZPackDatabase(tmp('zpack')); await z.open();
-    await expect(z.insert({ a: 1 }, -5)).rejects.toThrow();
+    const w = jest.spyOn((z as any).fd, 'write').mockRejectedValueOnce(new Error('disk full'));
+    await expect(z.insert({ a: 1 })).rejects.toThrow('disk full');
+    w.mockRestore();
     expect(await z.insert({ ok: true })).toBe(1);
+    expect(await z.get(1)).toEqual({ ok: true });
     await z.close();
   });
 
@@ -465,13 +471,18 @@ describe('writeFileAtomic', () => {
 describe('stableKey', () => {
   test.each([
     [{ a: 1, b: 2 }, { b: 2, a: 1 }],
-    [{ x: { p: 1, q: 2 } }, { x: { q: 2, p: 1 } }],
-    [{ x: [{ a: 1, b: 2 }] }, { x: [{ b: 2, a: 1 }] }],
     [{ a: { $in: [1, 2] }, b: { $gt: 3 } }, { b: { $gt: 3 }, a: { $in: [1, 2] } }],
+    [{ a: { $gt: 1, $lt: 5 } }, { a: { $lt: 5, $gt: 1 } }],
+    [{ $or: [{ a: 1, b: 2 }] }, { $or: [{ b: 2, a: 1 }] }],
   ])('same key regardless of key order (%#)', (a, b) => expect(stableKey(a)).toBe(stableKey(b)));
   test.each([
     [{ a: 1 }, { a: '1' }], [[1, 2], [2, 1]], [{ a: null }, {}], [{ a: { b: 1 } }, { a: { b: 2 } }],
+    // embedded-document literals compare in key order on MongoDB
+    [{ x: { p: 1, q: 2 } }, { x: { q: 2, p: 1 } }], [{ x: [{ a: 1, b: 2 }] }, { x: [{ b: 2, a: 1 }] }],
   ])('different values give different keys (%#)', (a, b) => expect(stableKey(a)).not.toBe(stableKey(b)));
+  test('options keep their order (orderBy priority)', () => {
+    expect(stableKey({ orderBy: { a: 'asc', b: 'asc' } }, false)).not.toBe(stableKey({ orderBy: { b: 'asc', a: 'asc' } }, false));
+  });
   test('primitives and null', () => {
     expect(stableKey(null)).toBe(stableKey(null));
     expect(stableKey(1)).not.toBe(stableKey('1'));
@@ -546,5 +557,148 @@ describe('term color', () => {
     expect(color.red.bold('hi')).toMatch(/hi/);
     expect(typeof color.green).toBe('function');
     expect(color.cyan(123)).toMatch(/123/);
+  });
+});
+
+// ---------------------------------------------------------------- review regressions
+describe('ZPack review regressions', () => {
+  const v1rec = (id: number, fields: Record<string, string> | null) => {
+    const body = Buffer.concat(fields ? Object.entries(fields).map(([k, v]) => Buffer.concat([Buffer.from([Buffer.byteLength(k)]), Buffer.from(k), Buffer.from([Buffer.byteLength(v)]), Buffer.from(v)])) : []);
+    const h = Buffer.alloc(6); h.writeUInt16LE(4 + body.length, 0); h.writeUInt32LE(id, 2);
+    return Buffer.concat([h, body]);
+  };
+
+  test('a write queued behind vacuum is encoded for the upgraded file', async () => {
+    const f = tmp('zpack');
+    fs.writeFileSync(f, v1rec(1, { a: '1' }));
+    const z = new ZPackDatabase(f); await z.open();
+    expect(z.format).toBe(1);
+    const v = z.vacuum();
+    const id = z.insert({ n: 'x'.repeat(300) }); // too long for v1: must be encoded as v2
+    await v; await id;
+    expect(z.format).toBe(2);
+    await z.close();
+    const r = new ZPackDatabase(f); await r.open();
+    expect(await r.get(await id)).toEqual({ n: 'x'.repeat(300) });
+    await r.close();
+  });
+
+  test('ids taken after a queued rollback are not reused', async () => {
+    const z = new ZPackDatabase(tmp('zpack')); await z.open();
+    const snap = await z.begin();
+    await z.insert({ tx: 1 });
+    const rb = z.rollback(snap);
+    const a = z.insert({ a: 1 });
+    await rb;
+    const b = await z.insert({ b: 1 });
+    expect(await a).not.toBe(b);
+    expect(await z.get(await a)).toEqual({ a: 1 });
+    expect(await z.get(b)).toEqual({ b: 1 });
+    await z.close();
+  });
+
+  test('vacuum never deletes an existing <file>.vacuum', async () => {
+    const f = tmp('zpack');
+    fs.writeFileSync(f + '.vacuum', 'precious');
+    const db: any = open('zpack', f);
+    await db.insert('t', { a: 1 });
+    await db.vacuum();
+    expect(fs.readFileSync(f + '.vacuum', 'utf8')).toBe('precious');
+    expect(fs.readdirSync(dir).filter(x => x.startsWith(path.basename(f)) && x.endsWith('.vacuum'))).toEqual([path.basename(f) + '.vacuum']);
+    await db.close();
+  });
+
+  test('upgrade keeps only the current version of a row updated by 1.0', async () => {
+    const f = tmp('zpack');
+    // 1.0 update: a second live document for the same row, the first never deleted
+    fs.writeFileSync(f, Buffer.concat([v1rec(1, { t: 'u', _id: '1', v: 'old' }), v1rec(2, { t: 'u', _id: '1', v: 'new' })]));
+    let db: any = open('zpack', f);
+    expect((await db.selectOne('u')).v).toBe('new');
+    await db.vacuum();
+    await db.close();
+    const raw = new ZPackDatabase(f); await raw.open();
+    expect(raw.keys()).toHaveLength(1);
+    await raw.close();
+    db = open('zpack', f);
+    await db.delete('u', {});
+    await db.close();
+    db = open('zpack', f);
+    expect(await db.count('u')).toBe(0);
+    await db.close();
+  });
+
+  test('a failed initialization releases the file and reports the error', async () => {
+    const f = tmp('zpack');
+    const bad = Buffer.from('{not json');
+    const body = Buffer.concat([Buffer.from([0]), bad]);
+    const h = Buffer.alloc(8); h.writeUInt32LE(body.length, 0); h.writeUInt32LE(1, 4);
+    fs.writeFileSync(f, Buffer.concat([Buffer.from('ZPK2'), Buffer.from([2, 0, 0, 0]), h, body]));
+    const db = open('zpack', f);
+    await expect(db.select('t')).rejects.toThrow();
+    await expect(db.close()).resolves.toBeUndefined();
+    expect(fs.statSync(f).size).toBe(8 + 8 + body.length); // nothing written
+  });
+
+  test('object values are not indexed and still found by a scan', async () => {
+    const f = tmp('zpack');
+    let db = open('zpack', f, { indexFields: { u: ['p'] } });
+    await db.insert('u', { p: { toString: 'x' } });
+    await db.insert('u', { p: 'plain' });
+    expect(await db.count('u', { p: 'plain' })).toBe(1);
+    await db.close();
+    db = open('zpack', f, { indexFields: { u: ['p'] } });
+    expect(await db.count('u')).toBe(2);
+    await db.close();
+  });
+
+  test('autoFlush: a failing footer does not fail the saved write', async () => {
+    const f = tmp('zpack');
+    const z = new ZPackDatabase(f, { autoFlush: true }); await z.open();
+    const spy = jest.spyOn(z as any, '_writeFooter').mockRejectedValueOnce(new Error('footer'));
+    const id = await z.insert({ a: 1 });
+    spy.mockRestore();
+    await z.close();
+    const r = new ZPackDatabase(f); await r.open();
+    expect(await r.get(id)).toEqual({ a: 1 });
+    await r.close();
+  });
+
+  test('short writes are continued', async () => {
+    const f = tmp('zpack');
+    const z = new ZPackDatabase(f); await z.open();
+    const fd = (z as any).fd; const real = fd.write.bind(fd);
+    const w = jest.spyOn(fd, 'write').mockImplementation((b: any, off: any, len: any, pos: any) => real(b, off, Math.max(1, Math.floor(len / 2)), pos));
+    await z.insert({ s: 'y'.repeat(1000) });
+    w.mockRestore();
+    await z.close();
+    const r = new ZPackDatabase(f); await r.open();
+    expect(await r.get(1)).toEqual({ s: 'y'.repeat(1000) });
+    await r.close();
+  });
+});
+
+describe('cache invalidation when a write rejects after saving', () => {
+  test.each(['json', 'zpack'] as Kind[])('%s: set with a throwing afterInsert hook', async (adapter) => {
+    const db = open(adapter, tmp(adapter), { cache: { type: 'memory' } });
+    expect(await db.select('u')).toEqual([]);
+    db.on('afterInsert', () => { throw new Error('hook'); });
+    await expect(db.set('u', { v: 1 }, { k: 'a' })).rejects.toThrow('hook');
+    expect(await db.select('u')).toHaveLength(1);
+    await db.close();
+  });
+});
+
+describe('JSON close keeps the exit retry when the save fails', () => {
+  test('listener stays registered while dirty', async () => {
+    const db: any = open('json', tmp('json'));
+    await db.insert('u', { a: 1 });
+    const before = process.listenerCount('exit');
+    const spy = jest.spyOn(db, '_saveNow').mockImplementation(async () => { /* save failed: stays dirty */ });
+    db.isDirty = true;
+    await db.close();
+    expect(process.listenerCount('exit')).toBe(before);
+    spy.mockRestore();
+    await db.close();
+    expect(process.listenerCount('exit')).toBe(before - 1);
   });
 });

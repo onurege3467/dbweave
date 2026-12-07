@@ -227,7 +227,9 @@ export class MySQLDatabase extends IDatabase {
       const result = await this.query(`INSERT INTO ${qi(table)} (${keys.map(qi).join(',')}) VALUES ${placeholders}`, values);
       return { n: result.affectedRows, first: Number(result.insertId) };
     });
-    await this.finishBulk(table, dataArray.map((d, i) => ({ _id: affected.first + i, ...d })));
+    // generated ids are handed out in row order from insertId; rows with their own _id keep it
+    let k = 0;
+    await this.finishBulk(table, dataArray.map(d => (d._id != null ? { ...d } : { _id: affected.first + k++, ...d })));
     return affected.n;
   }
 
