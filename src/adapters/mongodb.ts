@@ -16,7 +16,10 @@ export class MongoDBDatabase extends IDatabase {
 
     this.client = new MongoClient(uri, {
       serverSelectionTimeoutMS: 5000, // Fail fast if no server
-      connectTimeoutMS: 5000
+      connectTimeoutMS: 5000,
+      // credentials of a host/port config (a URL carries its own)
+      ...(!(config.url || config.uri) && config.username && { auth: { username: config.username, password: config.password } }),
+      ...(config.ssl && { tls: true, ...(typeof config.ssl === 'object' && config.ssl) }),
     });
 
     // Every operation awaits this; a failed connect rejects them all instead of queueing forever.

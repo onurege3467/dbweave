@@ -51,6 +51,19 @@ An append-only binary log with an index footer. Each row is one JSON document, s
 
 WAL mode is on by default. Tables and columns are created on first write, as TEXT, with numeric reads and sorts handled by the query core. `bulkInsert` runs as one transaction. A raw `query(sql, params)` method is available.
 
+## Hosted servers: TLS, URLs and credentials
+
+Every network adapter (mysql, postgres, mongodb, redis, and the redis cache) takes the same connection options:
+
+- `ssl`: `true` turns TLS on with certificate checks; an object is handed to the driver as its TLS options (`{ rejectUnauthorized: false }`, `{ ca }`, Mongo's `{ tlsCAFile }`). Hosted servers such as Neon, PlanetScale, Atlas and Upstash need it.
+- `url` (or `uri`): a connection string used instead of host/port/credentials. For mysql and postgres the database is the one it names and is not created for you.
+- `username` / `password`: sent by every adapter, Mongo and Redis included.
+
+```ts
+{ adapter: 'postgres', config: { host: 'ep-xxx.neon.tech', port: 5432, username, password, database: 'app', ssl: true } }
+{ adapter: 'postgres', config: { url: process.env.DATABASE_URL, ssl: true } }
+```
+
 ## mysql
 
 ```ts

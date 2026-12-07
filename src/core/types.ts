@@ -11,6 +11,12 @@ export interface NetworkConfig extends BaseConfig {
   url?: string;
   uri?: string;
   poolSize?: number;
+  /**
+   * TLS. `true` turns it on with the driver's defaults (certificates verified); an object is passed to
+   * the driver as its TLS options, e.g. `{ rejectUnauthorized: false }` or `{ ca: '...' }`. Hosted
+   * servers (Neon, PlanetScale, Atlas, Upstash, ...) usually require it.
+   */
+  ssl?: boolean | Record<string, any>;
 }
 
 export interface FileConfig extends BaseConfig {

@@ -2,6 +2,13 @@
 
 1.1 is a drop-in upgrade. Behavior changes are listed so nothing surprises you.
 
+## 1.1.1: hosted servers
+
+- New `ssl` option on every network adapter; Neon, PlanetScale and other hosted servers that require TLS now connect.
+- `url` / `uri` now work for mysql and postgres (they were ignored).
+- MongoDB sends `username` / `password` from a host/port config; 1.1.0 connected without them.
+- Redis (adapter and cache) sends `username`; the cache also accepts `url`.
+
 ## Safer files
 
 - **JSON and TOON never overwrite a file they could not read.** A corrupt or unreadable file is an error on every call, and the file is left untouched. Only a missing or empty file starts an empty database. (1.0 started with `{}` and could replace your data on the next save.)

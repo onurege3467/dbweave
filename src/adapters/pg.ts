@@ -19,10 +19,17 @@ export class PostgreSQLDatabase extends IDatabase {
     this.config = config;
     this._connectionPromise = new Promise(async (resolve, reject) => {
       try {
-        const tempPool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: 'postgres' });
-        try { await tempPool.query(`CREATE DATABASE ${qi(config.database)}`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
-        await tempPool.end();
-        this.pool = new Pool({ host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database: config.database, max: config.poolSize || 10 });
+        const url = config.url || config.uri;
+        const conn = (database?: string) => url
+          ? { connectionString: url, ...(config.ssl !== undefined && { ssl: config.ssl }) }
+          : { host: config.host || 'localhost', port: config.port || 5432, user: config.username, password: config.password, database, ssl: config.ssl };
+        // with a URL the database is the one it names, which must exist
+        if (!url) {
+          const tempPool = new Pool(conn('postgres'));
+          try { await tempPool.query(`CREATE DATABASE ${qi(config.database)}`); } catch (e: any) { if (!e.message.includes('already exists')) console.warn(e.message); }
+          await tempPool.end();
+        }
+        this.pool = new Pool({ ...conn(config.database), max: config.poolSize || 10 });
         this._connected = true;
         resolve(this.pool);
       } catch (error) {

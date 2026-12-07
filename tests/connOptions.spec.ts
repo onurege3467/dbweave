@@ -1,0 +1,132 @@
+// The options each network adapter hands its driver: TLS, connection URLs and credentials.
+const calls: Record<string, any[]> = { pg: [], mysqlConn: [], mysqlPool: [], mongo: [], redis: [] };
+
+jest.mock('pg', () => ({
+  Pool: function (o: any) {
+    calls.pg.push(o);
+    return { query: async () => ({ rows: [] }), end: async () => {} };
+  },
+}));
+jest.mock('mysql2/promise', () => {
+  const m = {
+    createConnection: async (o: any) => {
+      calls.mysqlConn.push(o);
+      return { query: async () => [[]], end: async () => {} };
+    },
+    createPool: (o: any) => { calls.mysqlPool.push(o); return { query: async () => [[]] }; },
+  };
+  return { __esModule: true, default: m, ...m };
+});
+jest.mock('mongodb', () => ({
+  MongoClient: function (uri: string, o: any) {
+    calls.mongo.push({ uri, ...o });
+    return { connect: async () => {}, db: () => ({}) };
+  },
+  ObjectId: class {},
+}));
+jest.mock('redis', () => ({
+  createClient: (o: any) => {
+    calls.redis.push(o);
+    return { on: () => {}, connect: async () => {} };
+  },
+  WatchError: class extends Error {},
+}));
+
+import { PostgreSQLDatabase } from '../src/adapters/pg';
+import { MySQLDatabase } from '../src/adapters/mysql';
+import { MongoDBDatabase } from '../src/adapters/mongodb';
+import { RedisDatabase } from '../src/adapters/redis';
+import { CacheWrapper } from '../src/core/cacheWrapper';
+
+const flush = () => new Promise(r => setImmediate(r));
+beforeEach(() => { for (const k in calls) calls[k] = []; });
+
+describe('connection options', () => {
+  test('pg: ssl reaches both pools', async () => {
+    new PostgreSQLDatabase({ host: 'h', port: 5432, username: 'u', password: 'p', database: 'd', ssl: true });
+    await flush();
+    expect(calls.pg).toHaveLength(2);
+    expect(calls.pg.every(o => o.ssl === true)).toBe(true);
+    expect(calls.pg[1]).toMatchObject({ host: 'h', user: 'u', password: 'p', database: 'd' });
+  });
+
+  test('pg: ssl options object is passed as is', async () => {
+    new PostgreSQLDatabase({ host: 'h', database: 'd', ssl: { rejectUnauthorized: false } });
+    await flush();
+    expect(calls.pg[1].ssl).toEqual({ rejectUnauthorized: false });
+  });
+
+  test('pg: without ssl no TLS option is set', async () => {
+    new PostgreSQLDatabase({ host: 'h', database: 'd' });
+    await flush();
+    expect(calls.pg[1].ssl).toBeUndefined();
+  });
+
+  test('pg: a URL is used as connectionString and skips CREATE DATABASE', async () => {
+    new PostgreSQLDatabase({ url: 'postgresql://u:p@h/d?sslmode=require', database: 'ignored', ssl: true });
+    await flush();
+    expect(calls.pg).toHaveLength(1);
+    expect(calls.pg[0]).toMatchObject({ connectionString: 'postgresql://u:p@h/d?sslmode=require', ssl: true });
+    expect(calls.pg[0].host).toBeUndefined();
+  });
+
+  test('pg: a URL without ssl leaves TLS to the URL', async () => {
+    new PostgreSQLDatabase({ uri: 'postgresql://h/d' });
+    await flush();
+    expect('ssl' in calls.pg[0]).toBe(false);
+  });
+
+  test('mysql: ssl true becomes an options object on both connections', async () => {
+    new MySQLDatabase({ host: 'h', username: 'u', password: 'p', database: 'd', ssl: true });
+    await flush();
+    expect(calls.mysqlConn[0]).toMatchObject({ host: 'h', user: 'u', ssl: {} });
+    expect(calls.mysqlConn[0].database).toBeUndefined();
+    expect(calls.mysqlPool[0]).toMatchObject({ host: 'h', database: 'd', ssl: {} });
+  });
+
+  test('mysql: no ssl sets none', async () => {
+    new MySQLDatabase({ host: 'h', database: 'd' });
+    await flush();
+    expect('ssl' in calls.mysqlPool[0]).toBe(false);
+  });
+
+  test('mysql: a URL is used as uri and skips CREATE DATABASE', async () => {
+    new MySQLDatabase({ url: 'mysql://u:p@h/d', ssl: { rejectUnauthorized: true } });
+    await flush();
+    expect(calls.mysqlConn).toHaveLength(0);
+    expect(calls.mysqlPool[0]).toMatchObject({ uri: 'mysql://u:p@h/d', ssl: { rejectUnauthorized: true } });
+  });
+
+  test('mongodb: host/port config sends its credentials', () => {
+    new MongoDBDatabase({ host: 'h', port: 27017, username: 'u', password: 'p', database: 'd' });
+    expect(calls.mongo[0]).toMatchObject({ uri: 'mongodb://h:27017', auth: { username: 'u', password: 'p' } });
+  });
+
+  test('mongodb: a URL keeps its own credentials', () => {
+    new MongoDBDatabase({ url: 'mongodb+srv://u:p@c/x', username: 'other', password: 'x' });
+    expect(calls.mongo[0].auth).toBeUndefined();
+  });
+
+  test('mongodb: ssl turns tls on and passes options', () => {
+    new MongoDBDatabase({ host: 'h', ssl: { tlsCAFile: '/ca.pem' } });
+    expect(calls.mongo[0]).toMatchObject({ tls: true, tlsCAFile: '/ca.pem' });
+  });
+
+  test('redis adapter: username and tls are passed', async () => {
+    const db = new RedisDatabase({ host: 'h', username: 'default', password: 'p', ssl: true });
+    await (db as any)._ensureConnection();
+    expect(calls.redis[0]).toMatchObject({ username: 'default', password: 'p', socket: { host: 'h', tls: true } });
+  });
+
+  test('redis adapter: no ssl, no tls', async () => {
+    const db = new RedisDatabase({ host: 'h' });
+    await (db as any)._ensureConnection();
+    expect(calls.redis[0].socket.tls).toBeUndefined();
+  });
+
+  test('redis cache: url, username and tls are passed', async () => {
+    new CacheWrapper({} as any, { type: 'redis', url: 'rediss://u:p@h:6380', username: 'u', ssl: { servername: 'h' } });
+    await flush();
+    expect(calls.redis[0]).toMatchObject({ url: 'rediss://u:p@h:6380', username: 'u', socket: { tls: true, servername: 'h' } });
+  });
+});

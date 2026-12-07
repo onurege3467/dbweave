@@ -32,7 +32,9 @@ export class RedisDatabase extends IDatabase {
         port: this.config.port || 6379,
         connectTimeout: 5000,
         reconnectStrategy: false,
-      },
+        ...(this.config.ssl && { tls: true, ...(typeof this.config.ssl === 'object' && this.config.ssl) }),
+      } as any,
+      username: this.config.username,
       password: this.config.password,
       database: Number(this.config.database) || 0,
     }) as RedisClientType;
