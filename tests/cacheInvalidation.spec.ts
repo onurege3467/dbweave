@@ -242,6 +242,26 @@ test('array fields, number/text mixes and decoded defaults count as possible mat
   await db.close();
 });
 
+test('decoded text: a 0 predicate and $like on a decoded number count as possible matches', async () => {
+  const { db, reads } = open({ type: 'memory' });
+  try {
+    // stored '"12a"' (MySQL compares it as 0) and '1.0' read back as 12a and 1
+    for (const [where, row] of [[{ code: 0 }, { code: '12a' }], [{ code: { $like: '%.0' } }, { code: 1 }]] as const) {
+      expect(await db.select('d', where as any)).toEqual([]);
+      await db.insert('d', row as any);
+      const n = reads();
+      await db.select('d', where as any);
+      expect(reads()).toBe(n + 1);
+    }
+    // still selective: 'u1' is not 101
+    await db.select('d', { userID: 101 }); // [] is cached; a null selectOne is not
+    await db.insert('d', { userID: 'u1' });
+    const n = reads();
+    await db.select('d', { userID: 101 });
+    expect(reads()).toBe(n);
+  } finally { await db.close(); }
+});
+
 test('a number where survives writes of unrelated text values (number/text matches only when equal)', async () => {
   const { db, reads } = open({ type: 'memory' });
   try {
