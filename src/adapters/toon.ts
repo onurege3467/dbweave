@@ -120,7 +120,8 @@ export class ToonDatabase extends IDatabase {
     this._pending = data;
     this._saving = this._saving
       .then(() => writeFileAtomic(this.filePath, data))
-      .catch(error => { this.isDirty = true; console.error("ToonDB save error:", error); })
+      .then(() => { this._saveFailed = false; })
+      .catch(error => { this.isDirty = true; this._saveFailed = true; console.error("ToonDB save error:", error); })
       .finally(() => { if (this._pending === data) this._pending = null; });
     return this._saving;
   }
@@ -299,10 +300,22 @@ export class ToonDatabase extends IDatabase {
     return this.increment(table, incs, where);
   }
 
+  /** The last save failed (dirty for that reason, not because of a write made while it ran). */
+  private _saveFailed = false;
+
   async close(): Promise<void> {
-    await this._saveNow();
-    // a failed save stays dirty: keep the exit-time retry, and tell the caller the data is not on disk
-    if (this.isDirty) throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
+    let saving = this._saveNow();
+    for (let i = 0; ; i++) {
+      await saving;
+      const latest = this._saving;
+      if (saving === latest && !this.isDirty) break;
+      // A debounce may have queued another snapshot and cleared the dirty flag.
+      // Wait for it before deciding whether a retry is needed.
+      if (i === 100 || (saving === latest && (this._saveFailed || this._loadError || this.txActive))) {
+        throw new Error(`could not save ${this.filePath} (see the logged error); the exit handler will retry`);
+      }
+      saving = saving === latest ? this._saveNow() : latest;
+    }
     process.off('exit', this._onExit);
   }
 }
