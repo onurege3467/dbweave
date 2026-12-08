@@ -89,6 +89,29 @@ function describe(where: Record<string, any> | null, value: any): string {
   } catch { return '*'; } // bigint and the like
 }
 
+/** Field predicates of a where, through $and/$or/$nor and operator objects: [field, operand values]. */
+function fields(w: any, out: [string, any[]][] = []): [string, any[]][] {
+  if (!isMap(w)) return out;
+  for (const [k, v] of Object.entries(w)) {
+    if (k === '$and' || k === '$or' || k === '$nor') { if (Array.isArray(v)) v.forEach(x => fields(x, out)); continue; }
+    if (k.startsWith('$')) continue;
+    const ops: any[] = isMap(v) ? Object.values(v as any) : [v];
+    out.push([k, ops.flatMap(o => Array.isArray(o) ? o : [o])]);
+  }
+  return out;
+}
+
+/**
+ * True when the local matcher cannot judge a row the way the database would: the row's field is
+ * an array or record (MongoDB matches array elements), or number and text meet (MySQL compares
+ * them numerically; a default may read back decoded, e.g. '1.0' as 1).
+ */
+const uncertain = (w: any, r: any): boolean => fields(w).some(([k, ops]) => {
+  const v = r?.[k];
+  if (Array.isArray(v) || (v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v))) return true;
+  return ops.some(o => (typeof o === 'number' && typeof v === 'string') || (typeof o === 'string' && typeof v === 'number'));
+});
+
 /**
  * Whether writing these rows (each before and after the write) can change a cached result: a row
  * it returned changed, or a row may now match its where (dbweave's matcher as is, or on folded
@@ -98,42 +121,44 @@ function hits(d: string, rows: any[]): boolean {
   if (d === '*') return true;
   try {
     const { w, ids } = JSON.parse(d), m = matcher(w), f = matcher(fold(w));
-    return rows.some(r => (r?._id != null && ids.includes(String(r._id))) || m(r) || f(fold(r))
+    return rows.some(r => (r?._id != null && ids.includes(String(r._id))) || m(r) || f(fold(r)) || uncertain(w, r)
       // An ASCII query can also match non-ASCII data (e.g. ss matches ß in some collations).
       || (hasText(w, () => true) && hasText(Object.values(r ?? {}), nonAscii)));
   } catch { return true; }
 }
 
+// Running writes are a sorted set of per-write tokens scored by lease expiry (ms): an expired
+// owner (a crashed process) drops out by itself instead of pinning a shared count.
+const PRUNE = `local now = redis.call('time') local ms = now[1] * 1000 + math.floor(now[2] / 1000)
+redis.call('zremrangebyscore', KEYS[1], '-inf', ms)`;
+
 /** Stores an entry only if no write of the table is running or finished since the read began. */
-const STORE = `
-local a = tonumber(redis.call('get', KEYS[3]) or '0')
+const STORE = `${PRUNE.replace('KEYS[1]', 'KEYS[3]')}
 local s = redis.call('get', KEYS[4]) or ''
-if a > 0 or s ~= ARGV[3] then return -1 end
+if redis.call('zcard', KEYS[3]) > 0 or s ~= ARGV[3] then return -1 end
 redis.call('setex', KEYS[1], ARGV[1], ARGV[2])
 redis.call('hset', KEYS[2], KEYS[1], ARGV[4])
 redis.call('expire', KEYS[2], ARGV[1])
 return redis.call('hlen', KEYS[2])`;
 
-// The per-write key prevents a late finisher from decrementing another writer's count
-// after its own mark expired. Refresh the count and the mark together.
-const BEGIN = `
-local active = tonumber(redis.call('get', KEYS[1]) or '0')
-active = math.max(0, active) + 1
-redis.call('set', KEYS[1], active, 'EX', ARGV[1])
-redis.call('set', KEYS[3], '1', 'EX', ARGV[1])
-return { active, redis.call('get', KEYS[2]) or '' }`;
+// Begin also moves the stamp, so no fill whose read started before the write is ever stored,
+// even when the write's END never reaches Redis.
+const BEGIN = `${PRUNE}
+redis.call('zadd', KEYS[1], ms + ARGV[1] * 1000, ARGV[2])
+redis.call('pexpire', KEYS[1], ARGV[1] * 1000)
+local s = redis.call('incr', KEYS[2])
+return { redis.call('zcard', KEYS[1]), tostring(s) }`;
 
-const RENEW = `
-if redis.call('exists', KEYS[2]) == 0 or tonumber(redis.call('get', KEYS[1]) or '0') <= 0 then
-  return 0
-end
-redis.call('expire', KEYS[2], ARGV[1])
-return redis.call('expire', KEYS[1], ARGV[1])`;
+const RENEW = `${PRUNE}
+if not redis.call('zscore', KEYS[1], ARGV[2]) then return 0 end
+redis.call('zadd', KEYS[1], 'XX', ms + ARGV[1] * 1000, ARGV[2])
+return redis.call('pexpire', KEYS[1], ARGV[1] * 1000)`;
 
-const END = `
-if ARGV[1] == '1' and redis.call('del', KEYS[3]) == 1 and tonumber(redis.call('get', KEYS[1]) or '0') > 0 then
-  redis.call('decr', KEYS[1])
-end
+/** Running writes, the stamp, and whether this write still holds its lease. */
+const STATE = `${PRUNE}
+return { redis.call('zcard', KEYS[1]), redis.call('get', KEYS[2]) or '', redis.call('zscore', KEYS[1], ARGV[1]) and 1 or 0 }`;
+
+const END = `redis.call('zrem', KEYS[1], ARGV[1])
 return redis.call('incr', KEYS[2])`;
 
 interface WriteMark {
@@ -232,7 +257,7 @@ export class CacheWrapper extends IDatabase {
   private _names(table: string, ver = '') {
     const t = encodeURIComponent(table), p = this.keyPrefix;
     // 'v2': 1.1 entries had no index and must never be read again
-    return { t, ver: `${p}v2:${t}`, index: `${p}q:${t}:${ver}`, active: `${p}a:${t}`, stamp: `${p}w:${t}` };
+    return { t, ver: `${p}v2:${t}`, index: `${p}q:${t}:${ver}`, active: `${p}aw:${t}`, stamp: `${p}w:${t}` };
   }
 
   /**
@@ -344,18 +369,18 @@ export class CacheWrapper extends IDatabase {
     this.writing.set(table, running + 1);
     this.epochs.set(table, epoch);
     const n = this._names(table);
-    const mark: WriteMark = { epoch, key: `${n.active}:${CacheWrapper._fresh()}`, overlapped: running > 0 };
+    const mark: WriteMark = { epoch, key: CacheWrapper._fresh(), overlapped: running > 0 };
     if (this._usesRedis()) {
       try {
         const [active, stamp] = await this._redisCall(() => this.redisClient!.eval(BEGIN, {
-          keys: [n.active, n.stamp, mark.key], arguments: [String(WRITE_MARK_TTL)],
+          keys: [n.active, n.stamp], arguments: [String(WRITE_MARK_TTL), mark.key],
         })) as [number, string];
         mark.stamp = stamp;
         mark.overlapped ||= active > 1;
         mark.renewal = setInterval(async () => {
           try {
             const renewed = await this._redisCall(() => this.redisClient!.eval(RENEW, {
-              keys: [n.active, mark.key], arguments: [String(WRITE_MARK_TTL)],
+              keys: [n.active], arguments: [String(WRITE_MARK_TTL), mark.key],
             }));
             if (!renewed) mark.overlapped = true;
           } catch { mark.overlapped = true; }
@@ -373,8 +398,10 @@ export class CacheWrapper extends IDatabase {
     if (mark.stamp === undefined || !this._usesRedis()) return true;
     const n = this._names(table);
     try {
-      const [active, stamp, token] = await this._redisCall(() => this.redisClient!.mGet([n.active, n.stamp, mark.key]));
-      return mark.overlapped || active !== '1' || (stamp ?? '') !== mark.stamp || token === null || this.epochs.get(table) !== mark.epoch;
+      const [active, stamp, held] = await this._redisCall(() => this.redisClient!.eval(STATE, {
+        keys: [n.active, n.stamp], arguments: [mark.key],
+      })) as [number, string, number];
+      return mark.overlapped || Number(active) !== 1 || stamp !== mark.stamp || !held || this.epochs.get(table) !== mark.epoch;
     } catch { return true; }
   }
 
@@ -385,11 +412,16 @@ export class CacheWrapper extends IDatabase {
     this.epochs.set(table, (this.epochs.get(table) ?? 0) + 1);
     if (this.redisClient && this.cacheType === 'redis') {
       const n = this._names(table);
-      try {
-        await this._redisCall(() => this.redisClient!.eval(END, {
-          keys: [n.active, n.stamp, mark.key], arguments: [mark.stamp === undefined ? '0' : '1'],
-        }));
-      } catch { this.redisAvailable = false; }
+      // retried: until END runs, a fill that read during the write could still be stored once the lease lapses
+      for (let i = 0; ; i++) {
+        try {
+          await this._redisCall(() => this.redisClient!.eval(END, { keys: [n.active, n.stamp], arguments: [mark.key] }));
+          break;
+        } catch {
+          if (i >= 2) { this.redisAvailable = false; break; }
+          await new Promise(r => setTimeout(r, 50 * (i + 1)));
+        }
+      }
     }
   }
 

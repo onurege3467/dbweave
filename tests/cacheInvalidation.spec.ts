@@ -230,6 +230,28 @@ test('SQLite insert invalidates queries for both its input text and stored defau
   }
 });
 
+test('array fields, number/text mixes and decoded defaults count as possible matches', async () => {
+  const { db, reads } = open({ type: 'memory' });
+  for (const [where, row] of [[{ tags: 'a' }, { tags: ['a', 'b'] }], [{ code: 1 }, { code: '1a' }], [{ state: '1.0' }, { state: 1 }]] as const) {
+    expect(await db.select('t', where as any)).toEqual([]);
+    await db.insert('t', row as any);
+    const n = reads();
+    await db.select('t', where as any);
+    expect(reads()).toBe(n + 1); // dropped, read again
+  }
+  await db.close();
+});
+
+test('SQLite: a text default read back as a number drops its cached query', async () => {
+  const db: any = createDatabase({ adapter: 'sqlite', config: { path: tmp(), cache: { type: 'memory' } } } as any);
+  try {
+    await db.db.query("CREATE TABLE s (_id INTEGER PRIMARY KEY, name TEXT, state TEXT DEFAULT '1.0')");
+    expect(await db.select('s', { state: '1.0' })).toEqual([]);
+    await db.insert('s', { name: 'n' });
+    expect(await db.select('s', { state: '1.0' })).toHaveLength(1);
+  } finally { await db.close(); }
+});
+
 (redisCache ? describe : describe.skip)('row-level invalidation across processes (shared Redis)', () => {
   test('a write in one instance drops only the matching entry another instance cached', async () => {
     const file = tmp(), cache = { ...redisCache, keyPrefix: `cx${Date.now()}:` };
@@ -317,17 +339,16 @@ test('SQLite insert invalidates queries for both its input text and stored defau
     const started = new Promise<void>(r => { entered = r; });
     a.on('beforeInsert', async () => { entered(); await gate; });
     const write = a.insert('users', { name: 'a' });
-    const active = `${cache.keyPrefix}a:users`, stamp = `${cache.keyPrefix}w:users`;
+    const active = `${cache.keyPrefix}aw:users`;
     try {
       await started;
       jest.spyOn(b.redisClient, 'eval').mockRejectedValueOnce(new Error('mark failed'));
       await b.insert('users', { name: 'b' });
-      expect(await a.redisClient.get(active)).toBe('1');
-      expect(await a.redisClient.get(stamp)).toBe('1');
+      expect(await a.redisClient.zCard(active)).toBe(1); // A's lease survives B's END
     } finally {
       release();
       await write;
-      try { expect(await a.redisClient.get(active)).toBe('0'); }
+      try { expect(await a.redisClient.zCard(active)).toBe(0); }
       finally { await a.close(); await b.close(); }
     }
   });
@@ -347,14 +368,15 @@ test('SQLite insert invalidates queries for both its input text and stored defau
     const started = new Promise<void>(r => { entered = r; });
     db.on('beforeInsert', async () => { entered(); await gate; });
     const write = db.insert('users', { name: 'saved' });
-    const active = `${cache.keyPrefix}a:users`;
+    const active = `${cache.keyPrefix}aw:users`;
     try {
       await started;
-      const [mark] = await db.redisClient.keys(`${active}:*`);
-      for (const key of [active, mark]) await db.redisClient.expire(key, 5);
+      const [mark] = await db.redisClient.zRange(active, 0, -1);
+      await db.redisClient.zAdd(active, { score: Date.now() + 5000, value: mark });
+      await db.redisClient.expire(active, 5);
       await renew();
-      for (const key of [active, mark]) expect(await db.redisClient.ttl(key)).toBeGreaterThan(5);
-      expect(await db.redisClient.get(active)).toBe('1');
+      expect(await db.redisClient.ttl(active)).toBeGreaterThan(5);
+      expect(await db.redisClient.zScore(active, mark)).toBeGreaterThan(Date.now() + 5000);
     } finally {
       release();
       timer.mockRestore();
@@ -370,7 +392,7 @@ test('SQLite insert invalidates queries for both its input text and stored defau
     const run = db.redisClient.eval.bind(db.redisClient);
     const never = new Promise(() => {});
     const redisEval = jest.spyOn(db.redisClient, 'eval').mockImplementation((...args: any[]) =>
-      args[0].includes("redis.call('decr'") ? never : run(...args));
+      args[0].includes("redis.call('zrem'") ? never : run(...args));
     try {
       await expect(db.insert('users', { name: 'saved' })).resolves.toBe(1);
       expect(await db.db.count('users', { name: 'saved' })).toBe(1);
@@ -379,6 +401,43 @@ test('SQLite insert invalidates queries for both its input text and stored defau
       redisEval.mockRestore();
       await db.close();
     }
+  });
+
+  test('a crashed writer\'s expired lease does not block fills ("Remove expired owners")', async () => {
+    const cache = { ...redisCache, keyPrefix: `ce${Date.now()}:` };
+    const { db: d, reads: r }: any = open(cache);
+    await ready();
+    await d.insert('users', { userID: 1 });
+    await d.redisClient.zAdd(`${cache.keyPrefix}aw:users`, { score: 0, value: 'crashed' });
+    await d.selectOne('users', { userID: 1 });
+    const n = r();
+    await d.selectOne('users', { userID: 1 });
+    expect(r()).toBe(n); // stored despite the dead owner
+    await d.close();
+  });
+
+  test('a fill that read before a write whose END never ran is still refused ("A failed END")', async () => {
+    const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cf${Date.now()}:` };
+    const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    await ready();
+    await a.insert('users', { userID: 1, name: 'a' });
+    let release!: () => void;
+    const gate = new Promise<void>(res => (release = res));
+    const orig = b.db.selectOne.bind(b.db);
+    b.db.selectOne = async (...x: any[]) => { const row = await orig(...x); await gate; return row; };
+    const stale = b.selectOne('users', { userID: 1 });
+    await new Promise(res => setTimeout(res, 50));
+    const run = a.redisClient.eval.bind(a.redisClient);
+    jest.spyOn(a.redisClient, 'eval').mockImplementation((...x: any[]) =>
+      x[0].includes("redis.call('zrem'") ? Promise.reject(new Error('closed')) : run(...x));
+    await a.update('users', { name: 'new' }, { userID: 1 });
+    await a.redisClient.del(`${cache.keyPrefix}aw:users`); // the lease lapsed
+    release();
+    expect((await stale).name).toBe('a');
+    b.db.selectOne = orig;
+    expect((await b.selectOne('users', { userID: 1 })).name).toBe('new'); // the stale fill was not stored
+    await a.close(); await b.close();
   });
 
   test('an entry missing from the index (1.1 format, or evicted) is never served', async () => {
