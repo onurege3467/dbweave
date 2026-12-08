@@ -63,7 +63,9 @@ export class MySQLDatabase extends IDatabase {
     let retries = 3;
     while (retries > 0) {
       try {
-        const [rows] = await pool.execute(sql, params);
+        // query, not execute: a cached prepared statement keeps the parameter type of its first run,
+        // so after `userID = 101` a later `userID = 'u2'` compared as a number ('u2' = 0 matched every text)
+        const [rows] = await pool.query(sql, params);
         return rows;
       } catch (error: any) {
         if ((error.code === 'ER_CON_COUNT_ERROR' || error.message.includes('Too many connections')) && retries > 1) {

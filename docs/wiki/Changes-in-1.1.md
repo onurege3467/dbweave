@@ -2,6 +2,7 @@
 
 ## 1.2.1
 
+- Fix (MySQL): queries ran as cached prepared statements, which keep the parameter type of their first run. After `{ userID: 101 }`, a later `{ userID: 'u2' }` on the same column compared as a number, so `select` returned every non-numeric row and `delete`/`update` failed with "Truncated incorrect DOUBLE value". Parameters are now escaped by the client (`query`), so each call compares with its own value type.
 - Fix: a cached query with a number value (e.g. `{ userID: 101 }`) was dropped by every write of a row whose field held text, whatever the text. Number and text now count as a match only when they compare equal numerically (`'101'`, `'101a'`, `'101.0'`).
 
 ## 1.2.0: row-level cache invalidation
