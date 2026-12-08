@@ -175,4 +175,19 @@ const mysql = e.TEST_MYSQL_ENABLED === 'true'
       await admin.close();
     }
   });
+  test('a text value after a number in the same statement matches by text (prepared statements kept the first type)', async () => {
+    const db: any = createDatabase({ adapter: 'mysql', config: mysql } as any);
+    const table = `rr_types_${Date.now()}`;
+    try {
+      for (const u of ['seed', 'u1', 'u2', 'ali']) await db.insert(table, { userID: u });
+      await db.select(table, { userID: 101 }); // the same SQL, first run with a number
+      expect((await db.select(table, { userID: 'u2' })).map((r: any) => r.userID)).toEqual(['u2']);
+      await db.delete(table, { userID: 101 });
+      await expect(db.delete(table, { userID: 'zzz' })).resolves.toBe(0); // not "Truncated incorrect DOUBLE value"
+      expect(await db.count(table, {})).toBe(4);
+    } finally {
+      await db.query(`DROP TABLE IF EXISTS \`${table}\``);
+      await db.close();
+    }
+  });
 });

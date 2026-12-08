@@ -89,28 +89,38 @@ function describe(where: Record<string, any> | null, value: any): string {
   } catch { return '*'; } // bigint and the like
 }
 
-/** Field predicates of a where, through $and/$or/$nor and operator objects: [field, operand values]. */
-function fields(w: any, out: [string, any[]][] = []): [string, any[]][] {
+/** Field predicates of a where, through $and/$or/$nor and operator objects: [field, operator, operand values]. */
+function fields(w: any, out: [string, string, any[]][] = []): [string, string, any[]][] {
   if (!isMap(w)) return out;
   for (const [k, v] of Object.entries(w)) {
     if (k === '$and' || k === '$or' || k === '$nor') { if (Array.isArray(v)) v.forEach(x => fields(x, out)); continue; }
     if (k.startsWith('$')) continue;
-    const ops: any[] = isMap(v) ? Object.values(v as any) : [v];
-    out.push([k, ops.flatMap(o => Array.isArray(o) ? o : [o])]);
+    const ops: [string, any][] = isMap(v) ? Object.entries(v as any) : [['$eq', v]];
+    for (const [op, o] of ops) out.push([k, op, Array.isArray(o) ? o : [o]]);
   }
   return out;
 }
 
 /**
  * True when the local matcher cannot judge a row the way the database would: the row's field is
- * an array or record (MongoDB matches array elements), or number and text meet (MySQL compares
- * them numerically; a default may read back decoded, e.g. '1.0' as 1 or '"foo"' as foo).
+ * an array or record (MongoDB matches array elements), or number and text that compare equal
+ * numerically (MySQL: '1a' = 1; a default may read back decoded, e.g. '1.0' as 1 or '"foo"' as foo).
  */
-const uncertain = (w: any, r: any): boolean => fields(w).some(([k, ops]) => {
+const uncertain = (w: any, r: any): boolean => fields(w).some(([k, op, ops]) => {
   const v = r?.[k];
   if (Array.isArray(v) || (v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v))) return true;
-  return ops.some(o => (typeof o === 'number' && typeof v === 'string') || (typeof o === 'string' && typeof v === 'number') || decoded(o, v));
+  // $like matches the stored text, which a decoded non-text value may not spell the same ('1.0' read back as 1)
+  if (op === '$like') return v != null && typeof v !== 'string';
+  // text read back decoded may have had another numeric prefix as stored: '"12a"' (0 to MySQL) reads as 12a
+  return ops.some(o => (typeof o === 'number' && typeof v === 'string' && (numeric(v) === o || o === 0))
+    || (typeof o === 'string' && typeof v === 'number' && numeric(o) === v) || decoded(o, v));
 });
+
+/** Text as MySQL compares it with a number: its leading numeric part ('1a' is 1, '1.0' is 1), else 0. */
+const numeric = (t: string): number => {
+  const m = /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(t);
+  return m ? Number(m[0]) : 0;
+};
 
 /** A text operand that reads back decoded as the row's value (SQLite parses stored JSON text: '"foo"' as foo). */
 const decoded = (o: any, v: any): boolean => {

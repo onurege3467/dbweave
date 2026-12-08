@@ -1,6 +1,6 @@
 {
   "name": "dbweave",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "One API for JSON, SQLite, MySQL, PostgreSQL, MongoDB, Redis and binary file storage, with caching, hooks, migrations and a CLI.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -28,6 +28,7 @@
     "db:up": "docker compose -f docker-compose.test.yml up -d --wait",
     "db:down": "docker compose -f docker-compose.test.yml down -v",
     "test:db": "DOTENV_PATH=.env.test jest --runInBand",
+    "test:conformance": "DOTENV_PATH=.env.test jest --runInBand tests/conformance.spec.ts tests/cachePrecision.spec.ts",
     "bench": "npm run build && node bench/run.js"
   },
   "files": [

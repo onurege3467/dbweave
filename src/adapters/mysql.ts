@@ -63,7 +63,9 @@ export class MySQLDatabase extends IDatabase {
     let retries = 3;
     while (retries > 0) {
       try {
-        const [rows] = await pool.execute(sql, params);
+        // query, not execute: a cached prepared statement keeps the parameter type of its first run,
+        // so after `userID = 101` a later `userID = 'u2'` compared as a number ('u2' = 0 matched every text)
+        const [rows] = await pool.query(sql, params);
         return rows;
       } catch (error: any) {
         if ((error.code === 'ER_CON_COUNT_ERROR' || error.message.includes('Too many connections')) && retries > 1) {
@@ -251,7 +253,7 @@ export class MySQLDatabase extends IDatabase {
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, sampleOf(where));
-      const set = Object.keys(incs).map(f => `${qi(f)} = ${qi(f)} + ?`).join(', ');
+      const set = Object.keys(incs).map(f => `${qi(f)} = COALESCE(${qi(f)}, 0) + ?`).join(', ');
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const result = await this.query(sql, [...Object.values(incs), ...values]);
