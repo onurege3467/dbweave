@@ -459,6 +459,40 @@ test('increment: rows are matched as the database stored them, not as Number() w
     }
   });
 
+  test('a fill whose read began during a write whose END never ran is refused ("confirmed completion fence")', async () => {
+    const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cd${Date.now()}:` };
+    const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    await ready();
+    await a.insert('users', { userID: 1, name: 'a' });
+    let go!: () => void, began!: () => void, release!: () => void, read!: () => void;
+    const writeGate = new Promise<void>(res => (go = res)), inWrite = new Promise<void>(res => (began = res));
+    const gate = new Promise<void>(res => (release = res)), readOld = new Promise<void>(res => (read = res));
+    a.on('beforeUpdate', async () => { began(); await writeGate; }); // after BEGIN, before the database changes
+    const run = a.redisClient.eval.bind(a.redisClient);
+    jest.spyOn(a.redisClient, 'eval').mockImplementation((...x: any[]) =>
+      x[0].includes("redis.call('zrem'") ? Promise.reject(new Error('closed')) : run(...x));
+    const write = a.update('users', { name: 'new' }, { userID: 1 });
+    const orig = b.db.selectOne.bind(b.db);
+    let stale: Promise<any> = Promise.resolve();
+    try {
+      await inWrite;
+      b.db.selectOne = async (...x: any[]) => { const row = await orig(...x); read(); await gate; return row; };
+      stale = b.selectOne('users', { userID: 1 }); // stamp recorded after BEGIN
+      await readOld; // holds the old row
+      go(); await write; // END fails every attempt
+      await b.redisClient.del(`${cache.keyPrefix}aw:users`); // the lease lapsed
+      release();
+      expect((await stale).name).toBe('a');
+      b.db.selectOne = orig;
+      expect((await b.selectOne('users', { userID: 1 })).name).toBe('new');
+    } finally {
+      go(); release();
+      await write.catch(() => {}); await stale.catch(() => {});
+      await a.close(); await b.close();
+    }
+  });
+
   test('an evicted stamp key cannot repeat a stamp a paused reader recorded ("Do not reuse Redis write stamps")', async () => {
     const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cs${Date.now()}:` };
     const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);

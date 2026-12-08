@@ -139,10 +139,14 @@ function hits(d: string, rows: any[]): boolean {
 const PRUNE = `local now = redis.call('time') local ms = now[1] * 1000 + math.floor(now[2] / 1000)
 redis.call('zremrangebyscore', KEYS[1], '-inf', ms)`;
 
-/** Stores an entry only if no write of the table is running or finished since the read began. */
+/**
+ * Stores an entry only if no write of the table is running or finished since the read began. A
+ * read that began during a write (its stamp is still that write's BEGIN stamp, ':b') is never
+ * stored: if that write's END is lost, only a later completed write makes the table fillable again.
+ */
 const STORE = `${PRUNE.replace('KEYS[1]', 'KEYS[3]')}
 local s = redis.call('get', KEYS[4]) or ''
-if redis.call('zcard', KEYS[3]) > 0 or s ~= ARGV[3] then return -1 end
+if redis.call('zcard', KEYS[3]) > 0 or s ~= ARGV[3] or string.sub(s, -2) == ':b' then return -1 end
 redis.call('setex', KEYS[1], ARGV[1], ARGV[2])
 redis.call('hset', KEYS[2], KEYS[1], ARGV[4])
 redis.call('expire', KEYS[2], ARGV[1])
