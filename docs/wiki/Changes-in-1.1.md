@@ -4,6 +4,7 @@
 
 - A write no longer clears its table's whole cache: only the cached queries it can change are dropped (see Caching and Hooks). When the table has cached queries, `update`/`delete`/`set`/`increment` read the affected rows first (up to 500), and `insert` reads the new row back by id. `bulkInsert` still clears the table.
 - The Redis cache uses a new key namespace (`v2`); 1.1 entries are never read and expire by their TTL. The cache needs `EVAL` (Lua) on the Redis server.
+- **Upgrading with a shared Redis cache:** 1.1 and 1.2 do not invalidate each other's entries. A 1.1 write does not drop 1.2 entries, and a 1.2 write does not drop 1.1 entries. A separate `keyPrefix` does not change this. While both versions can write to the same database, either stop every 1.1 process before starting 1.2, or run the mixed fleet without the cache (`cache` unset) and turn it on once only 1.2 is running.
 
 1.1 is a drop-in upgrade. Behavior changes are listed so nothing surprises you.
 

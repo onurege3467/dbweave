@@ -104,13 +104,20 @@ function fields(w: any, out: [string, any[]][] = []): [string, any[]][] {
 /**
  * True when the local matcher cannot judge a row the way the database would: the row's field is
  * an array or record (MongoDB matches array elements), or number and text meet (MySQL compares
- * them numerically; a default may read back decoded, e.g. '1.0' as 1).
+ * them numerically; a default may read back decoded, e.g. '1.0' as 1 or '"foo"' as foo).
  */
 const uncertain = (w: any, r: any): boolean => fields(w).some(([k, ops]) => {
   const v = r?.[k];
   if (Array.isArray(v) || (v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v))) return true;
-  return ops.some(o => (typeof o === 'number' && typeof v === 'string') || (typeof o === 'string' && typeof v === 'number'));
+  return ops.some(o => (typeof o === 'number' && typeof v === 'string') || (typeof o === 'string' && typeof v === 'number') || decoded(o, v));
 });
+
+/** A text operand that reads back decoded as the row's value (SQLite parses stored JSON text: '"foo"' as foo). */
+const decoded = (o: any, v: any): boolean => {
+  if (typeof o !== 'string' || v === undefined) return false;
+  try { const p = JSON.parse(o); return p !== null && typeof p !== 'object' && p !== o && fold(String(p)) === fold(String(v)); }
+  catch { return false; }
+};
 
 /**
  * Whether writing these rows (each before and after the write) can change a cached result: a row
@@ -142,12 +149,14 @@ redis.call('expire', KEYS[2], ARGV[1])
 return redis.call('hlen', KEYS[2])`;
 
 // Begin also moves the stamp, so no fill whose read started before the write is ever stored,
-// even when the write's END never reaches Redis.
+// even when the write's END never reaches Redis. Stamps are unique per write boundary (never a
+// counter): a stamp key evicted and recreated cannot repeat a value a paused reader recorded.
 const BEGIN = `${PRUNE}
 redis.call('zadd', KEYS[1], ms + ARGV[1] * 1000, ARGV[2])
 redis.call('pexpire', KEYS[1], ARGV[1] * 1000)
-local s = redis.call('incr', KEYS[2])
-return { redis.call('zcard', KEYS[1]), tostring(s) }`;
+local s = ARGV[2] .. ':b'
+redis.call('set', KEYS[2], s)
+return { redis.call('zcard', KEYS[1]), s }`;
 
 const RENEW = `${PRUNE}
 if not redis.call('zscore', KEYS[1], ARGV[2]) then return 0 end
@@ -158,8 +167,12 @@ return redis.call('pexpire', KEYS[1], ARGV[1] * 1000)`;
 const STATE = `${PRUNE}
 return { redis.call('zcard', KEYS[1]), redis.call('get', KEYS[2]) or '', redis.call('zscore', KEYS[1], ARGV[1]) and 1 or 0 }`;
 
-const END = `redis.call('zrem', KEYS[1], ARGV[1])
-return redis.call('incr', KEYS[2])`;
+// A write whose lease lapsed before END (a stall past the TTL) may have let fills in after its
+// invalidation: it ends with a fresh namespace, dropping them.
+const END = `local held = redis.call('zrem', KEYS[1], ARGV[1])
+if held == 0 and ARGV[2] == '1' then redis.call('set', KEYS[3], ARGV[3]) end
+redis.call('set', KEYS[2], ARGV[1] .. ':e')
+return held`;
 
 interface WriteMark {
   epoch: number;
@@ -290,7 +303,7 @@ export class CacheWrapper extends IDatabase {
   }
 
   /** The table's namespace version (a full clear replaces it; no key scan) and finished-write stamp. */
-  private async _ns(table: string): Promise<{ ver: string; stamp: string }> {
+  private async _ns(table: string, strict = false): Promise<{ ver: string; stamp: string }> {
     const n = this._names(table);
     try {
       let [ver, stamp] = await this._redisCall(() => this.redisClient!.mGet([n.ver, n.stamp]));
@@ -300,7 +313,11 @@ export class CacheWrapper extends IDatabase {
         ver = (await this._redisCall(() => this.redisClient!.get(n.ver))) ?? '0';
       }
       return { ver, stamp: stamp ?? '' };
-    } catch { this.redisAvailable = false; return { ver: 'mem', stamp: String(this.epochs.get(table) ?? 0) }; }
+    } catch (e) {
+      this.redisAvailable = false;
+      if (strict) throw e; // invalidation must not scan the 'mem' fallback's (empty) index
+      return { ver: 'mem', stamp: String(this.epochs.get(table) ?? 0) };
+    }
   }
 
   private async _getCacheValue(cache: any, key: string, index: string): Promise<any> {
@@ -415,7 +432,9 @@ export class CacheWrapper extends IDatabase {
       // retried: until END runs, a fill that read during the write could still be stored once the lease lapses
       for (let i = 0; ; i++) {
         try {
-          await this._redisCall(() => this.redisClient!.eval(END, { keys: [n.active, n.stamp], arguments: [mark.key] }));
+          await this._redisCall(() => this.redisClient!.eval(END, {
+            keys: [n.active, n.stamp, n.ver], arguments: [mark.key, mark.stamp === undefined ? '0' : '1', CacheWrapper._fresh()],
+          }));
           break;
         } catch {
           if (i >= 2) { this.redisAvailable = false; break; }
@@ -454,7 +473,7 @@ export class CacheWrapper extends IDatabase {
     if (!rows.length) return;
     if (this._usesRedis()) {
       try {
-        const index = this._names(table, (await this._ns(table)).ver).index;
+        const index = this._names(table, (await this._ns(table, true)).ver).index;
         const all = await this._redisCall(() => this.redisClient!.hGetAll(index));
         const drop = Object.keys(all).filter(k => hits(all[k], rows));
         if (drop.length) await this._redisCall(() => this.redisClient!.multi().del(drop).hDel(index, drop).exec());
@@ -586,20 +605,20 @@ export class CacheWrapper extends IDatabase {
     return this._write(table, 'bulkInsert', null, () => this.db.bulkInsert(table, dataArray), () => null);
   }
 
+  /** Rows after an arithmetic write, as stored (SQLite may compute other values than Number()), read back by id. */
+  private async _readBack(table: string, old: any[] | null): Promise<any[] | null> {
+    if (!old || !old.length) return old;
+    if (old.some(r => r?._id == null)) return null;
+    const now = await this.db.select(table, { _id: { $in: old.map(r => r._id) } }, { limit: MAX_ROWS + 1 });
+    return [...old, ...now];
+  }
+
   async increment(table: string, increments: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
-    return this._write(table, 'increment', where, () => this.db.increment(table, increments, where), old => old && [...old, ...old.map(r => {
-      const n = { ...r };
-      for (const [f, v] of Object.entries(increments)) n[f] = (Number(n[f]) || 0) + Number(v);
-      return n;
-    })]);
+    return this._write(table, 'increment', where, () => this.db.increment(table, increments, where), old => this._readBack(table, old));
   }
 
   async decrement(table: string, decrements: Record<string, number>, where: Record<string, any> = {}): Promise<number> {
-    return this._write(table, 'decrement', where, () => this.db.decrement(table, decrements, where), old => old && [...old, ...old.map(r => {
-      const n = { ...r };
-      for (const [f, v] of Object.entries(decrements)) n[f] = (Number(n[f]) || 0) - Number(v);
-      return n;
-    })]);
+    return this._write(table, 'decrement', where, () => this.db.decrement(table, decrements, where), old => this._readBack(table, old));
   }
 
   async close(): Promise<void> {

@@ -245,10 +245,24 @@ test('array fields, number/text mixes and decoded defaults count as possible mat
 test('SQLite: a text default read back as a number drops its cached query', async () => {
   const db: any = createDatabase({ adapter: 'sqlite', config: { path: tmp(), cache: { type: 'memory' } } } as any);
   try {
-    await db.db.query("CREATE TABLE s (_id INTEGER PRIMARY KEY, name TEXT, state TEXT DEFAULT '1.0')");
+    await db.db.query(`CREATE TABLE s (_id INTEGER PRIMARY KEY, name TEXT, state TEXT DEFAULT '1.0', q TEXT DEFAULT '"foo"')`);
     expect(await db.select('s', { state: '1.0' })).toEqual([]);
+    expect(await db.select('s', { q: '"foo"' })).toEqual([]);
     await db.insert('s', { name: 'n' });
     expect(await db.select('s', { state: '1.0' })).toHaveLength(1);
+    expect(await db.select('s', { q: '"foo"' })).toHaveLength(1); // stored with quotes, read back as foo
+  } finally { await db.close(); }
+});
+
+test('increment: rows are matched as the database stored them, not as Number() would compute them', async () => {
+  const { db }: any = open({ type: 'memory' });
+  try {
+    await db.insert('c', { n: 1 });
+    expect(await db.select('c', { n: 42 })).toEqual([]);
+    // database arithmetic that differs from the wrapper's (e.g. SQLite '5a' + 5 = 10)
+    db.db.increment = async (t: string, _inc: any, w: any) => db.db.update(t, { n: 42 }, w);
+    await db.increment('c', { n: 5 }, { n: 1 });
+    expect(await db.select('c', { n: 42 })).toHaveLength(1);
   } finally { await db.close(); }
 });
 
@@ -422,22 +436,101 @@ test('SQLite: a text default read back as a number drops its cached query', asyn
     const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
     await ready();
     await a.insert('users', { userID: 1, name: 'a' });
-    let release!: () => void;
-    const gate = new Promise<void>(res => (release = res));
+    let release!: () => void, read!: () => void;
+    const gate = new Promise<void>(res => (release = res)), readOld = new Promise<void>(res => (read = res));
     const orig = b.db.selectOne.bind(b.db);
-    b.db.selectOne = async (...x: any[]) => { const row = await orig(...x); await gate; return row; };
+    b.db.selectOne = async (...x: any[]) => { const row = await orig(...x); read(); await gate; return row; };
     const stale = b.selectOne('users', { userID: 1 });
-    await new Promise(res => setTimeout(res, 50));
-    const run = a.redisClient.eval.bind(a.redisClient);
-    jest.spyOn(a.redisClient, 'eval').mockImplementation((...x: any[]) =>
-      x[0].includes("redis.call('zrem'") ? Promise.reject(new Error('closed')) : run(...x));
-    await a.update('users', { name: 'new' }, { userID: 1 });
-    await a.redisClient.del(`${cache.keyPrefix}aw:users`); // the lease lapsed
-    release();
-    expect((await stale).name).toBe('a');
-    b.db.selectOne = orig;
-    expect((await b.selectOne('users', { userID: 1 })).name).toBe('new'); // the stale fill was not stored
-    await a.close(); await b.close();
+    try {
+      await readOld; // B holds the old row
+      const run = a.redisClient.eval.bind(a.redisClient);
+      jest.spyOn(a.redisClient, 'eval').mockImplementation((...x: any[]) =>
+        x[0].includes("redis.call('zrem'") ? Promise.reject(new Error('closed')) : run(...x));
+      await a.update('users', { name: 'new' }, { userID: 1 });
+      await b.redisClient.del(`${cache.keyPrefix}aw:users`); // the lease lapsed
+      release();
+      expect((await stale).name).toBe('a');
+      b.db.selectOne = orig;
+      expect((await b.selectOne('users', { userID: 1 })).name).toBe('new'); // the stale fill was not stored
+    } finally {
+      release();
+      await stale.catch(() => {});
+      await a.close(); await b.close();
+    }
+  });
+
+  test('an evicted stamp key cannot repeat a stamp a paused reader recorded ("Do not reuse Redis write stamps")', async () => {
+    const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cs${Date.now()}:` };
+    const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    await ready();
+    await a.insert('users', { userID: 1, name: 'a' });
+    await a.insert('users', { userID: 2, name: 'b' });
+    const stamp = `${cache.keyPrefix}w:users`;
+    await a.redisClient.del(stamp); // evicted
+    await a.update('users', { name: 'other' }, { userID: 2 }); // recreated: a counter would now read 2
+    let release!: () => void, read!: () => void;
+    const gate = new Promise<void>(res => (release = res)), readOld = new Promise<void>(res => (read = res));
+    const orig = b.db.selectOne.bind(b.db);
+    b.db.selectOne = async (...x: any[]) => { const row = await orig(...x); read(); await gate; return row; };
+    const stale = b.selectOne('users', { userID: 1 }); // records the stamp
+    try {
+      await readOld;
+      await a.redisClient.del(stamp); // evicted again: the next write would count 1, 2 once more
+      await a.update('users', { name: 'new' }, { userID: 1 });
+      release();
+      await stale;
+      b.db.selectOne = orig;
+      expect((await b.selectOne('users', { userID: 1 })).name).toBe('new');
+    } finally {
+      release();
+      await stale.catch(() => {});
+      await a.close(); await b.close();
+    }
+  });
+
+  test('a write whose lease lapsed before END drops fills stored in the gap ("A fill can store an old row after a write\'s lease expires")', async () => {
+    const file = tmp().replace(/json$/, 'sqlite'), cache = { ...redisCache, keyPrefix: `cg${Date.now()}:` };
+    const a: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    const b: any = createDatabase({ adapter: 'sqlite', config: { path: file, cache } } as any);
+    await ready();
+    await a.insert('users', { userID: 1, name: 'a' });
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(res => (release = res)), invalidated = new Promise<void>(res => (entered = res));
+    const end = a._end.bind(a);
+    a._end = async (...x: any[]) => { entered(); await gate; return end(...x); }; // stalls between invalidation and END
+    const write = a.update('users', { name: 'new' }, { userID: 1 });
+    try {
+      await invalidated;
+      await a.redisClient.del(`${cache.keyPrefix}aw:users`); // the lease lapsed
+      // a fill whose read began after BEGIN but saw the old row: forced here by stubbing the read
+      const orig = b.db.selectOne.bind(b.db);
+      b.db.selectOne = async () => ({ _id: 1, userID: 1, name: 'a' });
+      await b.selectOne('users', { userID: 1 }); // stored: no lease, stamp unchanged
+      b.db.selectOne = orig;
+      release();
+      await write;
+      expect((await b.selectOne('users', { userID: 1 })).name).toBe('new');
+    } finally {
+      release();
+      await write.catch(() => {});
+      await a.close(); await b.close();
+    }
+  });
+
+  test('a failed namespace lookup during invalidation clears the table ("Clear the Redis namespace when its lookup fails")', async () => {
+    const cache = { ...redisCache, keyPrefix: `cn${Date.now()}:` };
+    const d: any = createDatabase({ adapter: 'json', config: { path: tmp(), cache } } as any);
+    await ready();
+    await d.insert('users', { userID: 1 });
+    await d.selectOne('users', { userID: 1 });
+    const c = d.redisClient, vk = `${cache.keyPrefix}v2:users`, before = await c.get(vk);
+    const ns = d._ns.bind(d);
+    let calls = 0;
+    d._ns = async (t: string, strict?: boolean) => { if (strict && !calls++) { d.redisAvailable = false; if (strict) throw new Error('MGET failed'); } return ns(t, strict); };
+    await d.update('users', { name: 'x' }, { userID: 1 });
+    expect(await c.get(vk)).not.toBe(before);
+    await d.close();
   });
 
   test('an entry missing from the index (1.1 format, or evicted) is never served', async () => {
