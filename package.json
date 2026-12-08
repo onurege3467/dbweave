@@ -28,6 +28,7 @@
     "db:up": "docker compose -f docker-compose.test.yml up -d --wait",
     "db:down": "docker compose -f docker-compose.test.yml down -v",
     "test:db": "DOTENV_PATH=.env.test jest --runInBand",
+    "test:conformance": "DOTENV_PATH=.env.test jest --runInBand tests/conformance.spec.ts tests/cachePrecision.spec.ts",
     "bench": "npm run build && node bench/run.js"
   },
   "files": [

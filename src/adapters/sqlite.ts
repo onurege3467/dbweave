@@ -241,7 +241,7 @@ export class SQLiteDatabase extends IDatabase {
   async increment(table: string, incs: any, where: any): Promise<number> {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, sampleOf(where));
-      const set = Object.keys(incs).map(f => `${qi(f)} = CAST(${qi(f)} AS NUMERIC) + ?`);
+      const set = Object.keys(incs).map(f => `${qi(f)} = COALESCE(CAST(${qi(f)} AS NUMERIC), 0) + ?`);
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const res = await this.query(sql, [...Object.values(incs), ...values]);

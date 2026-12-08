@@ -57,7 +57,7 @@ export class MongoDBDatabase extends IDatabase {
     const formattedWhere = this._formatQuery(where);
     const affected = await this._execute(async () => {
       const res = await this.db!.collection(collection).updateMany(formattedWhere, { $set: data }, { session: this._session });
-      return res.modifiedCount;
+      return res.matchedCount; // rows the where matched, as the other adapters count, not only those whose values changed
     });
     await this.runHooks('afterUpdate', collection, { affected });
     return affected;

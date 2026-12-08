@@ -253,7 +253,7 @@ export class MySQLDatabase extends IDatabase {
   async increment(table: string, incs: Record<string, number>, where: Record<string, any>): Promise<number> {
     return this._execute('increment', table, async () => {
       await this.ensureTable(table, sampleOf(where));
-      const set = Object.keys(incs).map(f => `${qi(f)} = ${qi(f)} + ?`).join(', ');
+      const set = Object.keys(incs).map(f => `${qi(f)} = COALESCE(${qi(f)}, 0) + ?`).join(', ');
       const { whereClause, values } = this._buildWhereClause(where);
       const sql = `UPDATE ${qi(table)} SET ${set} ${whereClause}`;
       const result = await this.query(sql, [...Object.values(incs), ...values]);
