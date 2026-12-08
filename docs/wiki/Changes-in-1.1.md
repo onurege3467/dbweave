@@ -1,5 +1,9 @@
 # Changes in 1.1
 
+## 1.2.1
+
+- Fix: a cached query with a number value (e.g. `{ userID: 101 }`) was dropped by every write of a row whose field held text, whatever the text. Number and text now count as a match only when they compare equal numerically (`'101'`, `'101a'`, `'101.0'`).
+
 ## 1.2.0: row-level cache invalidation
 
 - A write no longer clears its table's whole cache: only the cached queries it can change are dropped (see Caching and Hooks). When the table has cached queries, `update`/`delete`/`set`/`increment` read the affected rows first (up to 500), and `insert` reads the new row back by id. `bulkInsert` still clears the table.

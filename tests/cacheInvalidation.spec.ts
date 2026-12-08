@@ -242,6 +242,22 @@ test('array fields, number/text mixes and decoded defaults count as possible mat
   await db.close();
 });
 
+test('a number where survives writes of unrelated text values (number/text matches only when equal)', async () => {
+  const { db, reads } = open({ type: 'memory' });
+  try {
+    for (const id of ['101', '102']) await db.insert('u', { userID: id });
+    await db.selectOne('u', { userID: 101 }); // cached with a number
+    await db.insert('u', { userID: 'u1' });
+    await db.update('u', { name: 'x' }, { userID: '102' });
+    const n = reads();
+    await db.selectOne('u', { userID: 101 });
+    expect(reads()).toBe(n); // still cached: neither 'u1' nor '102' equals 101
+    await db.update('u', { name: 'y' }, { userID: '101' });
+    await db.selectOne('u', { userID: 101 });
+    expect(reads()).toBe(n + 1); // '101' does
+  } finally { await db.close(); }
+});
+
 test('SQLite: a text default read back as a number drops its cached query', async () => {
   const db: any = createDatabase({ adapter: 'sqlite', config: { path: tmp(), cache: { type: 'memory' } } } as any);
   try {

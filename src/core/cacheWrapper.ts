@@ -103,14 +103,21 @@ function fields(w: any, out: [string, any[]][] = []): [string, any[]][] {
 
 /**
  * True when the local matcher cannot judge a row the way the database would: the row's field is
- * an array or record (MongoDB matches array elements), or number and text meet (MySQL compares
- * them numerically; a default may read back decoded, e.g. '1.0' as 1 or '"foo"' as foo).
+ * an array or record (MongoDB matches array elements), or number and text that compare equal
+ * numerically (MySQL: '1a' = 1; a default may read back decoded, e.g. '1.0' as 1 or '"foo"' as foo).
  */
 const uncertain = (w: any, r: any): boolean => fields(w).some(([k, ops]) => {
   const v = r?.[k];
   if (Array.isArray(v) || (v !== null && typeof v === 'object' && !(v instanceof Date) && !Buffer.isBuffer(v))) return true;
-  return ops.some(o => (typeof o === 'number' && typeof v === 'string') || (typeof o === 'string' && typeof v === 'number') || decoded(o, v));
+  return ops.some(o => (typeof o === 'number' && typeof v === 'string' && numeric(v) === o)
+    || (typeof o === 'string' && typeof v === 'number' && numeric(o) === v) || decoded(o, v));
 });
+
+/** Text as MySQL compares it with a number: its leading numeric part ('1a' is 1, '1.0' is 1), else 0. */
+const numeric = (t: string): number => {
+  const m = /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(t);
+  return m ? Number(m[0]) : 0;
+};
 
 /** A text operand that reads back decoded as the row's value (SQLite parses stored JSON text: '"foo"' as foo). */
 const decoded = (o: any, v: any): boolean => {
